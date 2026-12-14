@@ -1,0 +1,605 @@
+//! Local event storage in SQLite (spec 8, milestone 1).
+//!
+//! Every record is validated before it is stored. Raw wire bytes are kept so
+//! events can be relayed unchanged; a few fields are copied into indexed columns
+//! for fast queries. Reads that show events to a person ([`Store::feed`]) verify
+//! the stored bytes again, so a database edited behind our back is caught.
+
+use crate::event::{self, SignedEvent};
+use crate::identity::{DeviceCert, IdentityId, Inception};
+use crate::{Error, kind};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use web4_crypto::Hash;
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS identities (
+    id        BLOB PRIMARY KEY,
+    inception BLOB NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS certs (
+    id       BLOB PRIMARY KEY,
+    identity BLOB NOT NULL,
+    wire     BLOB NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS events (
+    id         BLOB PRIMARY KEY,
+    author     BLOB NOT NULL,
+    device     BLOB NOT NULL,
+    seq        INTEGER NOT NULL,
+    kind       INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    wire       BLOB NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS events_by_chain ON events (device, seq);
+CREATE INDEX IF NOT EXISTS events_by_kind_time ON events (kind, created_at);
+CREATE TABLE IF NOT EXISTS forked_devices (
+    device BLOB PRIMARY KEY
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS local (
+    key   TEXT PRIMARY KEY,
+    value BLOB NOT NULL
+) WITHOUT ROWID;
+";
+
+/// What happened to an inserted record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Inserted {
+    /// Stored.
+    New,
+    /// Already stored; nothing changed.
+    Duplicate,
+    /// Stored as evidence of a fork; the device is now flagged as misbehaving.
+    Fork,
+}
+
+/// A post in the feed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedItem {
+    /// Event id.
+    pub id: Hash,
+    /// Author.
+    pub author: IdentityId,
+    /// Claimed creation time (Unix seconds).
+    pub created_at: u64,
+    /// Post text (lossy UTF-8).
+    pub text: String,
+    /// `Ok` if the stored bytes still verify; otherwise why they were rejected.
+    pub verified: Result<(), Error>,
+}
+
+/// The local database.
+pub struct Store {
+    db: Connection,
+}
+
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store").finish_non_exhaustive()
+    }
+}
+
+fn sql_err(e: rusqlite::Error) -> Error {
+    Error::Storage(e.to_string())
+}
+
+fn hash_col(b: Vec<u8>) -> Result<Hash, Error> {
+    b.try_into().map_err(|_| Error::Storage("bad hash column".into()))
+}
+
+/// Default data directory: `$WEB4_HOME`, else `$XDG_DATA_HOME/web4`, else
+/// `~/.local/share/web4`.
+#[must_use]
+pub fn default_dir() -> Option<PathBuf> {
+    let env = |k| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    env("WEB4_HOME")
+        .or_else(|| env("XDG_DATA_HOME").map(|d| d.join("web4")))
+        .or_else(|| env("HOME").map(|h| h.join(".local/share/web4")))
+}
+
+impl Store {
+    /// Open (or create) the database at `path`.
+    pub fn open(path: &Path) -> Result<Self, Error> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| Error::Storage(e.to_string()))?;
+        }
+        #[cfg(unix)]
+        let fresh = !path.exists();
+        let db = Connection::open(path).map_err(sql_err)?;
+        #[cfg(unix)]
+        if fresh {
+            // The database holds secret keys in milestone 1: owner-only access.
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| Error::Storage(e.to_string()))?;
+        }
+        Self::init(db)
+    }
+
+    /// An in-memory database (tests, temporary nodes).
+    pub fn open_in_memory() -> Result<Self, Error> {
+        Self::init(Connection::open_in_memory().map_err(sql_err)?)
+    }
+
+    fn init(db: Connection) -> Result<Self, Error> {
+        db.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
+        )
+        .map_err(sql_err)?;
+        db.execute_batch(SCHEMA).map_err(sql_err)?;
+        Ok(Self { db })
+    }
+
+    // -- identities and certificates ---------------------------------------
+
+    /// Store an inception record after verifying it.
+    pub fn insert_inception(&self, wire: &[u8]) -> Result<Inserted, Error> {
+        let inc = Inception::decode(wire)?;
+        let n = self
+            .db
+            .prepare_cached("INSERT OR IGNORE INTO identities (id, inception) VALUES (?1, ?2)")
+            .map_err(sql_err)?
+            .execute(params![&inc.id().0[..], wire])
+            .map_err(sql_err)?;
+        Ok(if n == 0 { Inserted::Duplicate } else { Inserted::New })
+    }
+
+    /// The inception record of `identity`, if known.
+    pub fn inception(&self, identity: &IdentityId) -> Result<Option<Inception>, Error> {
+        self.inception_wire(identity)?.map(|w| Inception::decode(&w)).transpose()
+    }
+
+    /// Raw inception record of `identity`, if known.
+    pub fn inception_wire(&self, identity: &IdentityId) -> Result<Option<Vec<u8>>, Error> {
+        self.db
+            .prepare_cached("SELECT inception FROM identities WHERE id = ?1")
+            .map_err(sql_err)?
+            .query_row([&identity.0[..]], |r| r.get(0))
+            .optional()
+            .map_err(sql_err)
+    }
+
+    /// Store a device certificate after verifying it against its identity, which
+    /// must already be stored.
+    pub fn insert_cert(&self, wire: &[u8]) -> Result<Inserted, Error> {
+        let cert = DeviceCert::decode(wire)?;
+        let inc =
+            self.inception(&cert.identity)?.ok_or(Error::Missing("identity of certificate"))?;
+        cert.verify(&inc)?;
+        let n = self
+            .db
+            .prepare_cached("INSERT OR IGNORE INTO certs (id, identity, wire) VALUES (?1, ?2, ?3)")
+            .map_err(sql_err)?
+            .execute(params![&cert.id()[..], &cert.identity.0[..], wire])
+            .map_err(sql_err)?;
+        Ok(if n == 0 { Inserted::Duplicate } else { Inserted::New })
+    }
+
+    /// A stored certificate (not re-verified).
+    pub fn cert(&self, id: &Hash) -> Result<Option<DeviceCert>, Error> {
+        self.cert_wire(id)?.map(|w| DeviceCert::decode(&w)).transpose()
+    }
+
+    /// Raw stored certificate.
+    pub fn cert_wire(&self, id: &Hash) -> Result<Option<Vec<u8>>, Error> {
+        self.db
+            .prepare_cached("SELECT wire FROM certs WHERE id = ?1")
+            .map_err(sql_err)?
+            .query_row([&id[..]], |r| r.get(0))
+            .optional()
+            .map_err(sql_err)
+    }
+
+    // -- events --------------------------------------------------------------
+
+    /// Validate and store an event. Its certificate, its author's identity and
+    /// (for `seq` > 0) its previous event must already be stored.
+    pub fn insert_event(&self, wire: &[u8]) -> Result<Inserted, Error> {
+        let ev = SignedEvent::decode(wire)?;
+        let e = ev.event();
+        if self.has_event(ev.id())? {
+            return Ok(Inserted::Duplicate);
+        }
+        let cert = self.cert(&e.device)?.ok_or(Error::Missing("device certificate"))?;
+        let inc = self.inception(&e.author)?.ok_or(Error::Missing("author identity"))?;
+        ev.verify(&cert, &inc)?;
+
+        if let Some(prev) = e.prev {
+            let prev_wire = self.event_wire(&prev)?.ok_or(Error::Missing("previous event"))?;
+            event::check_link(Some(&SignedEvent::decode(&prev_wire)?), &ev)?;
+        } else {
+            event::check_link(None, &ev)?;
+        }
+
+        let fork: bool = self
+            .db
+            .prepare_cached("SELECT EXISTS (SELECT 1 FROM events WHERE device = ?1 AND seq = ?2)")
+            .map_err(sql_err)?
+            .query_row(params![&e.device[..], to_i64(e.seq)?], |r| r.get(0))
+            .map_err(sql_err)?;
+
+        let tx = self.db.unchecked_transaction().map_err(sql_err)?;
+        tx.prepare_cached(
+            "INSERT INTO events (id, author, device, seq, kind, created_at, wire)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )
+        .map_err(sql_err)?
+        .execute(params![
+            &ev.id()[..],
+            &e.author.0[..],
+            &e.device[..],
+            to_i64(e.seq)?,
+            to_i64(e.kind)?,
+            to_i64(e.created_at)?,
+            wire
+        ])
+        .map_err(sql_err)?;
+        if fork {
+            tx.prepare_cached("INSERT OR IGNORE INTO forked_devices (device) VALUES (?1)")
+                .map_err(sql_err)?
+                .execute([&e.device[..]])
+                .map_err(sql_err)?;
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(if fork { Inserted::Fork } else { Inserted::New })
+    }
+
+    /// Is an event with this id stored?
+    pub fn has_event(&self, id: &Hash) -> Result<bool, Error> {
+        self.db
+            .prepare_cached("SELECT EXISTS (SELECT 1 FROM events WHERE id = ?1)")
+            .map_err(sql_err)?
+            .query_row([&id[..]], |r| r.get(0))
+            .map_err(sql_err)
+    }
+
+    /// Raw stored event.
+    pub fn event_wire(&self, id: &Hash) -> Result<Option<Vec<u8>>, Error> {
+        self.db
+            .prepare_cached("SELECT wire FROM events WHERE id = ?1")
+            .map_err(sql_err)?
+            .query_row([&id[..]], |r| r.get(0))
+            .optional()
+            .map_err(sql_err)
+    }
+
+    /// Chain heads: for every device chain held, the highest `seq`.
+    pub fn heads(&self) -> Result<Vec<(Hash, u64)>, Error> {
+        let mut st = self
+            .db
+            .prepare_cached("SELECT device, MAX(seq) FROM events GROUP BY device ORDER BY device")
+            .map_err(sql_err)?;
+        let rows = st
+            .query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(sql_err)?;
+        rows.map(|r| {
+            let (d, s) = r.map_err(sql_err)?;
+            Ok((hash_col(d)?, from_i64(s)?))
+        })
+        .collect()
+    }
+
+    /// Wire bytes of `device`'s events with `seq` > `after` (all of them for
+    /// `None`), in `seq` order. Fork evidence is included.
+    pub fn events_after(&self, device: &Hash, after: Option<u64>) -> Result<Vec<Vec<u8>>, Error> {
+        let from = match after {
+            Some(s) => to_i64(s)?.checked_add(1).ok_or(Error::Invalid("seq overflow"))?,
+            None => 0,
+        };
+        let mut st = self
+            .db
+            .prepare_cached(
+                "SELECT wire FROM events WHERE device = ?1 AND seq >= ?2 ORDER BY seq, id",
+            )
+            .map_err(sql_err)?;
+        let rows = st.query_map(params![&device[..], from], |r| r.get(0)).map_err(sql_err)?;
+        rows.collect::<Result<_, _>>().map_err(sql_err)
+    }
+
+    /// The author of a device chain, if any of its events are stored.
+    pub fn chain_author(&self, device: &Hash) -> Result<Option<IdentityId>, Error> {
+        let a: Option<Vec<u8>> = self
+            .db
+            .prepare_cached("SELECT author FROM events WHERE device = ?1 LIMIT 1")
+            .map_err(sql_err)?
+            .query_row([&device[..]], |r| r.get(0))
+            .optional()
+            .map_err(sql_err)?;
+        a.map(|a| hash_col(a).map(IdentityId)).transpose()
+    }
+
+    /// Devices flagged for forking their chain.
+    pub fn forked_devices(&self) -> Result<Vec<Hash>, Error> {
+        let mut st =
+            self.db.prepare_cached("SELECT device FROM forked_devices").map_err(sql_err)?;
+        let rows = st.query_map([], |r| r.get::<_, Vec<u8>>(0)).map_err(sql_err)?;
+        rows.map(|r| hash_col(r.map_err(sql_err)?)).collect()
+    }
+
+    /// Text posts, newest first. Every item's stored bytes are verified again;
+    /// events at a forked position are left out (neither is authoritative).
+    pub fn feed(&self, limit: usize) -> Result<Vec<FeedItem>, Error> {
+        let mut st = self
+            .db
+            .prepare_cached(
+                "SELECT e.id, e.author, e.device, e.seq, e.created_at, e.wire FROM events e
+                 WHERE e.kind = ?1
+                   AND (SELECT COUNT(*) FROM events f WHERE f.device = e.device AND f.seq = e.seq) = 1
+                 ORDER BY e.created_at DESC, e.id LIMIT ?2",
+            )
+            .map_err(sql_err)?;
+        let rows = st
+            .query_map(params![to_i64(kind::TEXT_NOTE)?, limit as i64], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, Vec<u8>>(5)?,
+                ))
+            })
+            .map_err(sql_err)?;
+
+        // Verify each certificate once per call, not once per event.
+        let mut certs: HashMap<Hash, Result<(DeviceCert, Inception), Error>> = HashMap::new();
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, author, device, seq, created_at, wire) = row.map_err(sql_err)?;
+            let (id, author, device) =
+                (hash_col(id)?, IdentityId(hash_col(author)?), hash_col(device)?);
+            let decoded = SignedEvent::decode(&wire);
+            let text = match &decoded {
+                Ok(ev) => String::from_utf8_lossy(&ev.event().content).into_owned(),
+                Err(_) => String::new(),
+            };
+            let verified = decoded.and_then(|ev| {
+                let e = ev.event();
+                // The indexed columns must agree with the signed bytes.
+                if *ev.id() != id
+                    || e.author != author
+                    || e.device != device
+                    || to_i64(e.seq)? != seq
+                    || to_i64(e.created_at)? != created_at
+                {
+                    return Err(Error::Invalid("stored columns do not match the event"));
+                }
+                let entry = certs.entry(device).or_insert_with(|| {
+                    let cert = self.cert(&device)?.ok_or(Error::Missing("device certificate"))?;
+                    let inc = self.inception(&author)?.ok_or(Error::Missing("author identity"))?;
+                    cert.verify(&inc)?;
+                    Ok((cert, inc))
+                });
+                let (cert, inc) = entry.as_ref().map_err(Clone::clone)?;
+                ev.verify(cert, inc)
+            });
+            out.push(FeedItem { id, author, created_at: from_i64(created_at)?, text, verified });
+        }
+        Ok(out)
+    }
+
+    /// The highest `seq` in `device`'s chain and that event's id.
+    pub fn chain_head(&self, device: &Hash) -> Result<Option<(u64, Hash)>, Error> {
+        let r: Option<(i64, Vec<u8>)> = self
+            .db
+            .prepare_cached(
+                "SELECT seq, id FROM events WHERE device = ?1 ORDER BY seq DESC, id LIMIT 1",
+            )
+            .map_err(sql_err)?
+            .query_row([&device[..]], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .map_err(sql_err)?;
+        r.map(|(s, id)| Ok((from_i64(s)?, hash_col(id)?))).transpose()
+    }
+
+    // -- local settings and secrets -----------------------------------------
+
+    /// Store a local value (e.g. this node's keys).
+    pub fn set_local(&self, key: &str, value: &[u8]) -> Result<(), Error> {
+        self.db
+            .prepare_cached("INSERT OR REPLACE INTO local (key, value) VALUES (?1, ?2)")
+            .map_err(sql_err)?
+            .execute(params![key, value])
+            .map_err(sql_err)?;
+        Ok(())
+    }
+
+    /// Read a local value.
+    pub fn local(&self, key: &str) -> Result<Option<Vec<u8>>, Error> {
+        self.db
+            .prepare_cached("SELECT value FROM local WHERE key = ?1")
+            .map_err(sql_err)?
+            .query_row([key], |r| r.get(0))
+            .optional()
+            .map_err(sql_err)
+    }
+
+    /// Run raw SQL. For tests and tooling only (e.g. the tampering demo).
+    #[doc(hidden)]
+    pub fn raw_execute(&self, sql: &str, args: impl rusqlite::Params) -> Result<usize, Error> {
+        self.db.execute(sql, args).map_err(sql_err)
+    }
+}
+
+fn to_i64(n: u64) -> Result<i64, Error> {
+    i64::try_from(n).map_err(|_| Error::Invalid("number too large to store"))
+}
+
+fn from_i64(n: i64) -> Result<u64, Error> {
+    u64::try_from(n).map_err(|_| Error::Storage("negative number in database".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::Event;
+    use crate::identity::DEFAULT_CERT_VALIDITY;
+    use web4_crypto::{DeviceKeypair, HybridKeypair};
+
+    const T0: u64 = 1_800_000_000;
+
+    struct Node {
+        inc: Inception,
+        cert: DeviceCert,
+        dev: DeviceKeypair,
+    }
+
+    fn node() -> Node {
+        let keys = HybridKeypair::generate().unwrap();
+        let next = HybridKeypair::generate().unwrap();
+        let inc = Inception::create(&keys, next.public()).unwrap();
+        let dev = DeviceKeypair::generate().unwrap();
+        let cert = DeviceCert::issue(&keys, inc.id(), dev.public(), "d", T0, DEFAULT_CERT_VALIDITY)
+            .unwrap();
+        Node { inc, cert, dev }
+    }
+
+    fn post(n: &Node, seq: u64, prev: Option<Hash>, text: &str) -> SignedEvent {
+        Event {
+            author: n.inc.id(),
+            device: n.cert.id(),
+            seq,
+            prev,
+            created_at: T0 + 10 * (seq + 1),
+            kind: kind::TEXT_NOTE,
+            tags: vec![],
+            content: text.as_bytes().to_vec(),
+        }
+        .sign(&n.dev)
+        .unwrap()
+    }
+
+    fn store_with(n: &Node) -> Store {
+        let s = Store::open_in_memory().unwrap();
+        s.insert_inception(&n.inc.encode()).unwrap();
+        s.insert_cert(&n.cert.encode()).unwrap();
+        s
+    }
+
+    #[test]
+    fn insert_query_round_trip() {
+        let n = node();
+        let s = store_with(&n);
+        let e0 = post(&n, 0, None, "first");
+        let e1 = post(&n, 1, Some(*e0.id()), "second");
+        assert_eq!(s.insert_event(e0.wire()).unwrap(), Inserted::New);
+        assert_eq!(s.insert_event(e1.wire()).unwrap(), Inserted::New);
+        assert_eq!(s.insert_event(e1.wire()).unwrap(), Inserted::Duplicate);
+        assert_eq!(s.insert_inception(&n.inc.encode()).unwrap(), Inserted::Duplicate);
+        assert_eq!(s.insert_cert(&n.cert.encode()).unwrap(), Inserted::Duplicate);
+
+        assert_eq!(s.events_after(&n.cert.id(), None).unwrap(), vec![e0.wire(), e1.wire()]);
+        assert_eq!(s.events_after(&n.cert.id(), Some(0)).unwrap(), vec![e1.wire()]);
+        assert!(s.events_after(&n.cert.id(), Some(1)).unwrap().is_empty());
+        assert_eq!(s.chain_head(&n.cert.id()).unwrap(), Some((1, *e1.id())));
+        assert_eq!(s.chain_author(&n.cert.id()).unwrap(), Some(n.inc.id()));
+
+        let feed = s.feed(10).unwrap();
+        assert_eq!(feed.iter().map(|f| f.text.as_str()).collect::<Vec<_>>(), ["second", "first"]);
+        assert!(feed.iter().all(|f| f.verified.is_ok()));
+        assert_eq!(s.feed(1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn heads_update() {
+        let a = node();
+        let b = node();
+        let s = store_with(&a);
+        s.insert_inception(&b.inc.encode()).unwrap();
+        s.insert_cert(&b.cert.encode()).unwrap();
+        assert!(s.heads().unwrap().is_empty());
+        let a0 = post(&a, 0, None, "a0");
+        s.insert_event(a0.wire()).unwrap();
+        assert_eq!(s.heads().unwrap(), vec![(a.cert.id(), 0)]);
+        s.insert_event(post(&a, 1, Some(*a0.id()), "a1").wire()).unwrap();
+        s.insert_event(post(&b, 0, None, "b0").wire()).unwrap();
+        let mut want = vec![(a.cert.id(), 1), (b.cert.id(), 0)];
+        want.sort();
+        assert_eq!(s.heads().unwrap(), want);
+    }
+
+    #[test]
+    fn invalid_events_refused() {
+        let n = node();
+        let s = store_with(&n);
+        let e0 = post(&n, 0, None, "ok");
+        // Bad signature.
+        let mut bad = e0.wire().to_vec();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(s.insert_event(&bad).is_err());
+        // Gap: seq 1 whose prev is not stored.
+        let e1 = post(&n, 1, Some(*e0.id()), "next");
+        assert_eq!(s.insert_event(e1.wire()), Err(Error::Missing("previous event")));
+        // Unknown certificate / identity.
+        let stranger = node();
+        assert_eq!(
+            s.insert_event(post(&stranger, 0, None, "x").wire()),
+            Err(Error::Missing("device certificate"))
+        );
+        assert_eq!(
+            Store::open_in_memory().unwrap().insert_cert(&n.cert.encode()),
+            Err(Error::Missing("identity of certificate"))
+        );
+        // Garbage.
+        assert!(s.insert_event(&[0x80]).is_err());
+        assert!(s.insert_inception(&[0x00]).is_err());
+        assert!(s.heads().unwrap().is_empty());
+        // Wrong prev hash.
+        s.insert_event(e0.wire()).unwrap();
+        let wrong = post(&n, 1, Some([9; 32]), "x");
+        assert!(s.insert_event(wrong.wire()).is_err());
+    }
+
+    #[test]
+    fn forks_kept_as_evidence() {
+        let n = node();
+        let s = store_with(&n);
+        let a = post(&n, 0, None, "one");
+        let b = post(&n, 0, None, "two");
+        assert_eq!(s.insert_event(a.wire()).unwrap(), Inserted::New);
+        assert_eq!(s.insert_event(b.wire()).unwrap(), Inserted::Fork);
+        assert_eq!(s.forked_devices().unwrap(), vec![n.cert.id()]);
+        assert_eq!(s.events_after(&n.cert.id(), None).unwrap().len(), 2);
+        assert!(s.feed(10).unwrap().is_empty(), "forked posts are not shown");
+    }
+
+    #[test]
+    fn tampering_in_database_is_detected() {
+        let n = node();
+        let s = store_with(&n);
+        let e0 = post(&n, 0, None, "hello");
+        s.insert_event(e0.wire()).unwrap();
+        // Edit the stored bytes: change "hello" to "jello".
+        let mut wire = e0.wire().to_vec();
+        let pos = wire.windows(5).position(|w| w == b"hello").unwrap();
+        wire[pos] = b'j';
+        s.raw_execute("UPDATE events SET wire = ?1", [&wire]).unwrap();
+        let feed = s.feed(10).unwrap();
+        assert_eq!(feed.len(), 1);
+        assert!(feed[0].verified.is_err());
+        // Edit only an index column.
+        s.raw_execute("UPDATE events SET wire = ?1, created_at = 5", [e0.wire()]).unwrap();
+        assert!(s.feed(10).unwrap()[0].verified.is_err());
+    }
+
+    #[test]
+    fn local_values_and_file_db() {
+        let dir = std::env::temp_dir().join(format!("web4-store-test-{}", std::process::id()));
+        let path = dir.join("web4.sqlite");
+        {
+            let s = Store::open(&path).unwrap();
+            assert_eq!(s.local("k").unwrap(), None);
+            s.set_local("k", b"v").unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.local("k").unwrap().as_deref(), Some(&b"v"[..]));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

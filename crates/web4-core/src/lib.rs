@@ -5,6 +5,7 @@
 pub mod cbor;
 pub mod event;
 pub mod identity;
+pub mod store;
 
 pub use event::{Event, SignedEvent};
 pub use identity::{DeviceCert, IdentityId, Inception};
@@ -41,6 +42,10 @@ pub enum Error {
     Crypto(crypto::Error),
     /// A record broke a validity rule.
     Invalid(&'static str),
+    /// A record that this one depends on is not known yet.
+    Missing(&'static str),
+    /// The database failed.
+    Storage(String),
 }
 
 impl std::fmt::Display for Error {
@@ -49,6 +54,8 @@ impl std::fmt::Display for Error {
             Error::Encoding(e) => write!(f, "encoding: {e}"),
             Error::Crypto(e) => write!(f, "crypto: {e}"),
             Error::Invalid(s) => f.write_str(s),
+            Error::Missing(s) => write!(f, "missing {s}"),
+            Error::Storage(s) => write!(f, "storage: {s}"),
         }
     }
 }
