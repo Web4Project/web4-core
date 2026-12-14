@@ -8,6 +8,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+mdns-sd = { version = "0.23", default-features = false }
 web4-core.workspace = true
 
 [lints]
