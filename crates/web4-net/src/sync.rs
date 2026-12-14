@@ -8,6 +8,8 @@
 //! 2. Responder → `Hello`, `Heads`, then everything the initiator is missing
 //!    (`Records` first, then `Events` in `seq` order), then `Done`
 //! 3. Initiator → everything the responder is missing, then `Done`
+//! 4. Responder → `Done` once everything is stored, so when [`initiate`] returns
+//!    successfully both sides have committed the transfer
 //!
 //! Every received record is fully validated before it is stored. Invalid ones
 //! are counted and skipped; the rest of the sync carries on.
@@ -84,7 +86,10 @@ pub fn initiate(
     let theirs = expect_heads(ch)?;
     receive(store, ch, &mut report)?;
     send_missing(store, ch, &theirs, &mut report)?;
-    Ok(report)
+    match ch.recv()? {
+        Message::Done => Ok(report),
+        _ => Err(SyncError::Protocol("expected final Done")),
+    }
 }
 
 /// Run a sync as the side that accepted the connection.
@@ -99,6 +104,7 @@ pub fn respond(
     ch.send(&Message::Heads(store.heads()?))?;
     send_missing(store, ch, &theirs, &mut report)?;
     receive(store, ch, &mut report)?;
+    ch.send(&Message::Done)?;
     Ok(report)
 }
 

@@ -356,7 +356,18 @@ impl Store {
             };
             let verified = decoded.and_then(|ev| {
                 let e = ev.event();
-                // The indexed columns must agree with the signed bytes.
+                // First the signature chain, using only what the signed bytes say...
+                let (e_device, e_author) = (e.device, e.author);
+                let entry = certs.entry(e_device).or_insert_with(|| {
+                    let cert = self.cert(&e_device)?.ok_or(Error::Missing("device certificate"))?;
+                    let inc =
+                        self.inception(&e_author)?.ok_or(Error::Missing("author identity"))?;
+                    cert.verify(&inc)?;
+                    Ok((cert, inc))
+                });
+                let (cert, inc) = entry.as_ref().map_err(Clone::clone)?;
+                ev.verify(cert, inc)?;
+                // ...then the indexed columns must agree with the signed bytes.
                 if *ev.id() != id
                     || e.author != author
                     || e.device != device
@@ -365,14 +376,7 @@ impl Store {
                 {
                     return Err(Error::Invalid("stored columns do not match the event"));
                 }
-                let entry = certs.entry(device).or_insert_with(|| {
-                    let cert = self.cert(&device)?.ok_or(Error::Missing("device certificate"))?;
-                    let inc = self.inception(&author)?.ok_or(Error::Missing("author identity"))?;
-                    cert.verify(&inc)?;
-                    Ok((cert, inc))
-                });
-                let (cert, inc) = entry.as_ref().map_err(Clone::clone)?;
-                ev.verify(cert, inc)
+                Ok(())
             });
             out.push(FeedItem { id, author, created_at: from_i64(created_at)?, text, verified });
         }

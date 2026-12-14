@@ -12,10 +12,9 @@ name = "web4"
 path = "src/main.rs"
 
 [dependencies]
-web4-crypto.workspace = true
 web4-core.workspace = true
 web4-net.workspace = true
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 
 [lints]
 workspace = true
