@@ -1,0 +1,21 @@
+[package]
+name = "web4-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "web4"
+path = "src/main.rs"
+
+[dependencies]
+web4-crypto.workspace = true
+web4-core.workspace = true
+web4-net.workspace = true
+clap = { version = "4", features = ["derive"] }
+
+[lints]
+workspace = true

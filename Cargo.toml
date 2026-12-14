@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = ["crates/web4-crypto", "crates/web4-core", "crates/web4-net", "crates/web4-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/Web4Project/web4-core"
+publish = false
+
+[workspace.dependencies]
+web4-crypto = { path = "crates/web4-crypto" }
+web4-core = { path = "crates/web4-core" }
+web4-net = { path = "crates/web4-net" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
