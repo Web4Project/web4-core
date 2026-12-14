@@ -5,7 +5,7 @@ members = ["crates/web4-crypto", "crates/web4-core", "crates/web4-net", "crates/
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.90"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/Web4Project/web4-core"
 publish = false
@@ -17,3 +17,15 @@ web4-net = { path = "crates/web4-net" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# Small, fast release binaries.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Crypto is slow unoptimised; keep tests quick while our own code stays debuggable.
+[profile.dev.package."*"]
+opt-level = 3
