@@ -8,8 +8,11 @@
 use crate::event::{self, SignedEvent};
 use crate::identity::{DeviceCert, IdentityId, Inception};
 use crate::{Error, kind};
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OptionalExtension, params};
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Database layout version (`PRAGMA user_version`).
 const SCHEMA_VERSION: i64 = 1;
@@ -79,6 +82,23 @@ pub struct FeedItem {
 /// The local database.
 pub struct Store {
     db: Connection,
+    /// Identities and certificates this process has already verified while
+    /// inserting, so a sync of many events checks each slow post-quantum
+    /// signature once, not once per event.
+    verified: RefCell<Verified>,
+}
+
+/// Verification results remembered across events (bounded).
+#[derive(Default)]
+struct Verified {
+    inceptions: HashMap<IdentityId, Arc<Inception>>,
+    certs: HashMap<Hash, Result<(), Error>>,
+}
+
+impl Verified {
+    /// Upper bound on remembered entries of each kind (an ML-DSA public key with
+    /// its expanded matrix is ~30 KB, so this caps the cache at a few MB).
+    const MAX: usize = 128;
 }
 
 impl std::fmt::Debug for Store {
@@ -134,6 +154,13 @@ impl Store {
             "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
         )
         .map_err(sql_err)?;
+        // Don't flush the write-ahead log into the database every time a
+        // connection closes. Each short `web4` command would otherwise pay for
+        // resetting, syncing and deleting the log: about 230 ms per command on
+        // btrfs, against about 1 ms of real work. SQLite still checkpoints
+        // automatically once the log reaches 1000 pages, and crash safety is
+        // unchanged (WAL with synchronous = NORMAL).
+        db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true).map_err(sql_err)?;
         let version: i64 =
             db.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(sql_err)?;
         if version == 0 {
@@ -148,14 +175,17 @@ impl Store {
                         .into(),
                 ));
             }
-            db.execute_batch(SCHEMA).map_err(sql_err)?;
-            db.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(sql_err)?;
+            // One transaction: one sync instead of one per table.
+            db.execute_batch(&format!(
+                "BEGIN; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+            ))
+            .map_err(sql_err)?;
         } else if version != SCHEMA_VERSION {
             return Err(Error::Storage(format!(
                 "database format {version} is not supported (expected {SCHEMA_VERSION})"
             )));
         }
-        Ok(Self { db })
+        Ok(Self { db, verified: RefCell::default() })
     }
 
     // -- identities and certificates ---------------------------------------
@@ -269,14 +299,25 @@ impl Store {
     /// Spec 4.2 rules 2–3: signature, plus a certificate from the author for the
     /// device key covering `created_at`. Certificate signatures are checked once
     /// per certificate id and remembered in `cache`.
-    fn check_event(
-        &self,
-        ev: &SignedEvent,
-        cache: &mut HashMap<Hash, Result<(), Error>>,
-    ) -> Result<(), Error> {
+    fn check_event(&self, ev: &SignedEvent, cache: &mut Verified) -> Result<(), Error> {
         let e = ev.event();
         ev.verify_signature()?;
-        let inc = self.inception(&e.author)?.ok_or(Error::Missing("author identity"))?;
+        let inc = match cache.inceptions.get(&e.author) {
+            Some(inc) => Arc::clone(inc),
+            None => {
+                let inc =
+                    Arc::new(self.inception(&e.author)?.ok_or(Error::Missing("author identity"))?);
+                if cache.inceptions.len() >= Verified::MAX {
+                    cache.inceptions.clear();
+                }
+                cache.inceptions.insert(e.author, Arc::clone(&inc));
+                inc
+            }
+        };
+        if cache.certs.len() >= Verified::MAX {
+            cache.certs.clear();
+        }
+        let cache = &mut cache.certs;
         let certs = self.certs_covering(&e.author, &e.device, e.created_at)?;
         let mut why = Error::Missing("certificate covering this event");
         for cert in &certs {
@@ -301,7 +342,7 @@ impl Store {
         if self.has_event(ev.id())? {
             return Ok(Inserted::Duplicate);
         }
-        self.check_event(&ev, &mut HashMap::new())?;
+        self.check_event(&ev, &mut self.verified.borrow_mut())?;
 
         if let Some(prev) = e.prev {
             let prev_wire = self.event_wire(&prev)?.ok_or(Error::Missing("previous event"))?;
@@ -317,30 +358,64 @@ impl Store {
             .query_row(params![&e.device[..], to_i64(e.seq)?], |r| r.get(0))
             .map_err(sql_err)?;
 
-        let tx = self.db.unchecked_transaction().map_err(sql_err)?;
-        tx.prepare_cached(
-            "INSERT INTO events (id, author, device, seq, kind, created_at, wire)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        )
-        .map_err(sql_err)?
-        .execute(params![
-            &ev.id()[..],
-            &e.author.0[..],
-            &e.device[..],
-            to_i64(e.seq)?,
-            to_i64(e.kind)?,
-            to_i64(e.created_at)?,
-            wire
-        ])
-        .map_err(sql_err)?;
-        if fork {
-            tx.prepare_cached("INSERT OR IGNORE INTO forked_devices (device) VALUES (?1)")
+        // A savepoint makes the two writes atomic, and nests inside the batch
+        // transaction of `insert_events`.
+        self.db.execute_batch("SAVEPOINT insert_event").map_err(sql_err)?;
+        let written = (|| -> Result<(), Error> {
+            self.db
+                .prepare_cached(
+                    "INSERT INTO events (id, author, device, seq, kind, created_at, wire)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )
                 .map_err(sql_err)?
-                .execute([&e.device[..]])
+                .execute(params![
+                    &ev.id()[..],
+                    &e.author.0[..],
+                    &e.device[..],
+                    to_i64(e.seq)?,
+                    to_i64(e.kind)?,
+                    to_i64(e.created_at)?,
+                    wire
+                ])
                 .map_err(sql_err)?;
+            if fork {
+                self.db
+                    .prepare_cached("INSERT OR IGNORE INTO forked_devices (device) VALUES (?1)")
+                    .map_err(sql_err)?
+                    .execute([&e.device[..]])
+                    .map_err(sql_err)?;
+            }
+            Ok(())
+        })();
+        match written {
+            Ok(()) => self.db.execute_batch("RELEASE insert_event").map_err(sql_err)?,
+            Err(err) => {
+                let _ = self.db.execute_batch("ROLLBACK TO insert_event; RELEASE insert_event");
+                return Err(err);
+            }
         }
-        tx.commit().map_err(sql_err)?;
         Ok(if fork { Inserted::Fork } else { Inserted::New })
+    }
+
+    /// Validate and store many events in one database transaction (much faster
+    /// than one commit each). Events are applied in order, so later ones may
+    /// depend on earlier ones. Each gets its own result; an invalid event is
+    /// skipped and the rest are still stored. A database failure aborts the
+    /// whole batch.
+    pub fn insert_events(&self, wires: &[Vec<u8>]) -> Result<Vec<Result<Inserted, Error>>, Error> {
+        self.db.execute_batch("BEGIN").map_err(sql_err)?;
+        let mut results = Vec::with_capacity(wires.len());
+        for w in wires {
+            match self.insert_event(w) {
+                Err(Error::Storage(e)) => {
+                    let _ = self.db.execute_batch("ROLLBACK");
+                    return Err(Error::Storage(e));
+                }
+                r => results.push(r),
+            }
+        }
+        self.db.execute_batch("COMMIT").map_err(sql_err)?;
+        Ok(results)
     }
 
     /// Is an event with this id stored?
@@ -466,8 +541,9 @@ impl Store {
             })
             .map_err(sql_err)?;
 
-        // Verify each certificate once per call, not once per event.
-        let mut cache = HashMap::new();
+        // A fresh cache: the feed re-verifies identities and certificates from
+        // the stored bytes (once each per call), so database edits are caught.
+        let mut cache = Verified::default();
         let mut out = Vec::new();
         for row in rows {
             let (id, author, device, seq, created_at, wire) = row.map_err(sql_err)?;
@@ -726,6 +802,35 @@ mod tests {
         s.insert_event(e0.wire()).unwrap();
         let wrong = post(&n, 1, Some([9; 32]), "x");
         assert!(s.insert_event(wrong.wire()).is_err());
+    }
+
+    #[test]
+    fn batch_insert_applies_in_order_and_skips_bad_ones() {
+        let n = node();
+        let s = store_with(&n);
+        let e0 = post(&n, 0, None, "a");
+        let e1 = post(&n, 1, Some(*e0.id()), "b");
+        let mut bad = e1.wire().to_vec();
+        *bad.last_mut().unwrap() ^= 1;
+        let e2 = post(&n, 2, Some(*e1.id()), "c");
+        let wires = vec![
+            e0.wire().to_vec(),
+            bad,
+            e1.wire().to_vec(),
+            e2.wire().to_vec(),
+            e0.wire().to_vec(),
+        ];
+        let r = s.insert_events(&wires).unwrap();
+        assert_eq!(r[0], Ok(Inserted::New));
+        assert!(r[1].is_err());
+        assert_eq!(
+            (r[2].clone(), r[3].clone(), r[4].clone()),
+            (Ok(Inserted::New), Ok(Inserted::New), Ok(Inserted::Duplicate))
+        );
+        assert_eq!(s.heads().unwrap(), vec![(n.key(), 2, *e2.id())]);
+        // Still usable for single inserts afterwards (no transaction left open).
+        let e3 = post(&n, 3, Some(*e2.id()), "d");
+        assert_eq!(s.insert_event(e3.wire()).unwrap(), Inserted::New);
     }
 
     #[test]

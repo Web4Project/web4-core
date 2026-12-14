@@ -241,14 +241,12 @@ fn receive(store: &Store, ch: &mut impl Channel, report: &mut SyncReport) -> Res
                 }
             }
             Message::Events(events) => {
-                for w in events {
-                    match store.insert_event(&w) {
+                // One database transaction per message (a frame holds up to 1 MiB).
+                for result in store.insert_events(&events)? {
+                    match result {
                         Ok(Inserted::New) => report.received += 1,
                         Ok(Inserted::Duplicate) => report.duplicates += 1,
                         Ok(Inserted::Fork) => report.forks += 1,
-                        Err(web4_core::Error::Storage(e)) => {
-                            return Err(SyncError::Store(web4_core::Error::Storage(e)));
-                        }
                         Err(_) => report.rejected += 1,
                     }
                 }
