@@ -60,6 +60,11 @@ Tampering check (step 5): build with `--features test-tools` to get the hidden
 then shows it as `REJECTED`. Release builds don't include it.
 
 Several nodes can run on one machine with `--home DIR` (or `WEB4_HOME`).
+
+On Linux, `tools/offline-lan-demo.sh` runs the demo between two **simulated
+devices with no internet**, without root: each gets its own network namespace
+and IP address, joined by a virtual Ethernet cable, and they find each other
+with real mDNS. It is a stand-in for, not a replacement of, the two-machine test.
 `cargo test` runs the whole demo with two nodes on loopback.
 
 ## License
