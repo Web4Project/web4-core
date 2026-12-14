@@ -28,6 +28,38 @@ cargo run -p web4-cli -- --help
 
 CI runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test`.
 
+## Milestone 1 demo
+
+Two devices on one Wi-Fi network, internet unplugged. On each:
+
+```sh
+web4 init --name laptop-a          # prints your w4id1… identity
+web4 post "hello from A"
+```
+
+On device B, stay online so A can find it:
+
+```sh
+web4 serve                         # advertises _web4._tcp on the LAN, port 47470
+```
+
+On device A:
+
+```sh
+web4 peers                         # lists B
+web4 sync                          # finds B over mDNS and exchanges posts
+web4 feed                          # both posts, "verified"
+```
+
+If multicast is blocked on the network, use `web4 sync --peer <B's IP>:47470`.
+Allow TCP port 47470 and UDP 5353 (mDNS) through the firewall on B.
+
+Tampering check (step 5): `web4 debug-tamper` corrupts the newest stored post
+(testing only); `web4 feed` then shows it as `REJECTED`.
+
+Several nodes can run on one machine with `--home DIR` (or `WEB4_HOME`).
+`cargo test` runs the whole demo with two nodes on loopback.
+
 ## License
 
 [GNU Affero General Public License v3.0 or later](LICENSE) (`AGPL-3.0-or-later`).
