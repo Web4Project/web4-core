@@ -3,8 +3,10 @@
 //! Spec: `Web4Project/Control-Center` → `docs/spec-v2.md`.
 
 pub mod cbor;
+pub mod event;
 pub mod identity;
 
+pub use event::{Event, SignedEvent};
 pub use identity::{DeviceCert, IdentityId, Inception};
 pub use web4_crypto as crypto;
 
