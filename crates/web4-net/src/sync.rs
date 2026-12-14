@@ -1,0 +1,437 @@
+//! Chain-head sync (spec 6.1).
+//!
+//! Each device writes one chain, so two nodes only need to compare the highest
+//! `seq` they hold per chain ("heads") and send the rest. The order is fixed so
+//! neither side ever writes while the other is also writing:
+//!
+//! 1. Initiator → `Hello`, `Heads`
+//! 2. Responder → `Hello`, `Heads`, then everything the initiator is missing
+//!    (`Records` first, then `Events` in `seq` order), then `Done`
+//! 3. Initiator → everything the responder is missing, then `Done`
+//!
+//! Every received record is fully validated before it is stored. Invalid ones
+//! are counted and skipped; the rest of the sync carries on.
+
+use crate::proto::{Channel, MAX_FRAME, Message, PROTOCOL_VERSION};
+use std::collections::{BTreeSet, HashMap};
+use std::io;
+use web4_core::crypto::Hash;
+use web4_core::identity::IdentityId;
+use web4_core::store::{Inserted, Store};
+
+/// What a sync did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncReport {
+    /// The peer's identity (from its `Hello`).
+    pub peer: Option<IdentityId>,
+    /// Events we sent.
+    pub sent: usize,
+    /// New events we stored.
+    pub received: usize,
+    /// Events we already had.
+    pub duplicates: usize,
+    /// Events stored as fork evidence.
+    pub forks: usize,
+    /// Records or events we refused.
+    pub rejected: usize,
+}
+
+/// Why a sync stopped.
+#[derive(Debug)]
+pub enum SyncError {
+    /// The connection failed.
+    Io(io::Error),
+    /// The peer broke the protocol.
+    Protocol(&'static str),
+    /// Our own database failed.
+    Store(web4_core::Error),
+}
+
+impl std::fmt::Display for SyncError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SyncError::Io(e) => write!(f, "connection: {e}"),
+            SyncError::Protocol(s) => write!(f, "protocol: {s}"),
+            SyncError::Store(e) => write!(f, "store: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for SyncError {}
+
+impl From<io::Error> for SyncError {
+    fn from(e: io::Error) -> Self {
+        SyncError::Io(e)
+    }
+}
+
+impl From<web4_core::Error> for SyncError {
+    fn from(e: web4_core::Error) -> Self {
+        SyncError::Store(e)
+    }
+}
+
+/// Run a sync as the side that opened the connection.
+pub fn initiate(
+    store: &Store,
+    me: &IdentityId,
+    ch: &mut impl Channel,
+) -> Result<SyncReport, SyncError> {
+    let mut report = SyncReport::default();
+    ch.send(&Message::Hello { version: PROTOCOL_VERSION, identity: *me })?;
+    ch.send(&Message::Heads(store.heads()?))?;
+    report.peer = Some(expect_hello(ch)?);
+    let theirs = expect_heads(ch)?;
+    receive(store, ch, &mut report)?;
+    send_missing(store, ch, &theirs, &mut report)?;
+    Ok(report)
+}
+
+/// Run a sync as the side that accepted the connection.
+pub fn respond(
+    store: &Store,
+    me: &IdentityId,
+    ch: &mut impl Channel,
+) -> Result<SyncReport, SyncError> {
+    let mut report = SyncReport { peer: Some(expect_hello(ch)?), ..SyncReport::default() };
+    let theirs = expect_heads(ch)?;
+    ch.send(&Message::Hello { version: PROTOCOL_VERSION, identity: *me })?;
+    ch.send(&Message::Heads(store.heads()?))?;
+    send_missing(store, ch, &theirs, &mut report)?;
+    receive(store, ch, &mut report)?;
+    Ok(report)
+}
+
+fn expect_hello(ch: &mut impl Channel) -> Result<IdentityId, SyncError> {
+    match ch.recv()? {
+        Message::Hello { version: PROTOCOL_VERSION, identity } => Ok(identity),
+        Message::Hello { .. } => Err(SyncError::Protocol("unsupported protocol version")),
+        _ => Err(SyncError::Protocol("expected Hello")),
+    }
+}
+
+fn expect_heads(ch: &mut impl Channel) -> Result<HashMap<Hash, u64>, SyncError> {
+    match ch.recv()? {
+        Message::Heads(h) => Ok(h.into_iter().collect()),
+        _ => Err(SyncError::Protocol("expected Heads")),
+    }
+}
+
+/// Send everything the peer lacks according to its heads, then `Done`.
+fn send_missing(
+    store: &Store,
+    ch: &mut impl Channel,
+    theirs: &HashMap<Hash, u64>,
+    report: &mut SyncReport,
+) -> Result<(), SyncError> {
+    let mut authors = BTreeSet::new();
+    let mut devices = Vec::new();
+    for (device, seq) in store.heads()? {
+        let have = theirs.get(&device).copied();
+        if have.is_some_and(|h| h >= seq) {
+            continue;
+        }
+        if let Some(author) = store.chain_author(&device)? {
+            authors.insert(author);
+        }
+        devices.push((device, have));
+    }
+    if devices.is_empty() {
+        ch.send(&Message::Done)?;
+        return Ok(());
+    }
+
+    // Identities, then certificates, then events: each depends on the one before.
+    let mut inceptions = Vec::new();
+    for a in &authors {
+        inceptions.extend(store.inception_wire(a)?);
+    }
+    send_chunked(ch, inceptions, |b| Message::Records { inceptions: b, certs: vec![] })?;
+    let mut certs = Vec::new();
+    for (d, _) in &devices {
+        certs.extend(store.cert_wire(d)?);
+    }
+    send_chunked(ch, certs, |b| Message::Records { inceptions: vec![], certs: b })?;
+    for (device, have) in &devices {
+        let events = store.events_after(device, *have)?;
+        report.sent += events.len();
+        send_chunked(ch, events, Message::Events)?;
+    }
+    ch.send(&Message::Done)?;
+    Ok(())
+}
+
+/// Send `items` in as few messages as fit under the frame limit.
+fn send_chunked(
+    ch: &mut impl Channel,
+    items: Vec<Vec<u8>>,
+    wrap: impl Fn(Vec<Vec<u8>>) -> Message,
+) -> io::Result<()> {
+    const BUDGET: usize = MAX_FRAME - 1024; // room for headers
+    let mut batch = Vec::new();
+    let mut size = 0;
+    for item in items {
+        let cost = item.len() + 9;
+        if !batch.is_empty() && size + cost > BUDGET {
+            ch.send(&wrap(std::mem::take(&mut batch)))?;
+            size = 0;
+        }
+        size += cost;
+        batch.push(item);
+    }
+    if !batch.is_empty() {
+        ch.send(&wrap(batch))?;
+    }
+    Ok(())
+}
+
+/// Store everything the peer sends until its `Done`.
+fn receive(store: &Store, ch: &mut impl Channel, report: &mut SyncReport) -> Result<(), SyncError> {
+    loop {
+        match ch.recv()? {
+            Message::Records { inceptions, certs } => {
+                for w in inceptions {
+                    if store.insert_inception(&w).is_err() {
+                        report.rejected += 1;
+                    }
+                }
+                for w in certs {
+                    if store.insert_cert(&w).is_err() {
+                        report.rejected += 1;
+                    }
+                }
+            }
+            Message::Events(events) => {
+                for w in events {
+                    match store.insert_event(&w) {
+                        Ok(Inserted::New) => report.received += 1,
+                        Ok(Inserted::Duplicate) => report.duplicates += 1,
+                        Ok(Inserted::Fork) => report.forks += 1,
+                        Err(web4_core::Error::Storage(e)) => {
+                            return Err(SyncError::Store(web4_core::Error::Storage(e)));
+                        }
+                        Err(_) => report.rejected += 1,
+                    }
+                }
+            }
+            Message::Done => return Ok(()),
+            Message::Hello { .. } | Message::Heads(_) => {
+                return Err(SyncError::Protocol("unexpected message during transfer"));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use web4_core::crypto::{DeviceKeypair, HybridKeypair};
+    use web4_core::event::{Event, SignedEvent};
+    use web4_core::identity::{DEFAULT_CERT_VALIDITY, DeviceCert, Inception};
+    use web4_core::kind;
+
+    const T0: u64 = 1_800_000_000;
+
+    /// In-memory duplex channel; an optional hook can tamper with outgoing messages.
+    struct Mem {
+        tx: Sender<Message>,
+        rx: Receiver<Message>,
+        hook: Option<Box<dyn FnMut(Message) -> Message + Send>>,
+    }
+
+    impl Channel for Mem {
+        fn send(&mut self, m: &Message) -> io::Result<()> {
+            let m = match &mut self.hook {
+                Some(h) => h(m.clone()),
+                None => m.clone(),
+            };
+            self.tx.send(m).map_err(|_| io::ErrorKind::BrokenPipe.into())
+        }
+        fn recv(&mut self) -> io::Result<Message> {
+            self.rx.recv().map_err(|_| io::ErrorKind::UnexpectedEof.into())
+        }
+    }
+
+    fn pair() -> (Mem, Mem) {
+        let (a_tx, b_rx) = channel();
+        let (b_tx, a_rx) = channel();
+        (Mem { tx: a_tx, rx: a_rx, hook: None }, Mem { tx: b_tx, rx: b_rx, hook: None })
+    }
+
+    struct Node {
+        id: IdentityId,
+        store: Store,
+        cert: DeviceCert,
+        dev: DeviceKeypair,
+        head: Option<(u64, Hash)>,
+    }
+
+    impl Node {
+        fn new() -> Self {
+            let keys = HybridKeypair::generate().unwrap();
+            let next = HybridKeypair::generate().unwrap();
+            let inc = Inception::create(&keys, next.public()).unwrap();
+            let dev = DeviceKeypair::generate().unwrap();
+            let cert =
+                DeviceCert::issue(&keys, inc.id(), dev.public(), "d", T0, DEFAULT_CERT_VALIDITY)
+                    .unwrap();
+            let store = Store::open_in_memory().unwrap();
+            store.insert_inception(&inc.encode()).unwrap();
+            store.insert_cert(&cert.encode()).unwrap();
+            Node { id: inc.id(), store, cert, dev, head: None }
+        }
+
+        fn post(&mut self, text: &str) -> SignedEvent {
+            let seq = self.head.map_or(0, |(s, _)| s + 1);
+            let ev = Event {
+                author: self.id,
+                device: self.cert.id(),
+                seq,
+                prev: self.head.map(|(_, id)| id),
+                created_at: T0 + 100 + seq,
+                kind: kind::TEXT_NOTE,
+                tags: vec![],
+                content: text.as_bytes().to_vec(),
+            }
+            .sign(&self.dev)
+            .unwrap();
+            self.store.insert_event(ev.wire()).unwrap();
+            self.head = Some((seq, *ev.id()));
+            ev
+        }
+    }
+
+    /// Run a full sync between two nodes, each on its own thread.
+    fn sync(
+        a: Node,
+        b: Node,
+        hook: Option<Box<dyn FnMut(Message) -> Message + Send>>,
+    ) -> (Node, Node, SyncReport, SyncReport) {
+        let (mut ca, mut cb) = pair();
+        cb.hook = hook;
+        let t = std::thread::spawn(move || {
+            let r = respond(&b.store, &b.id, &mut cb).unwrap();
+            (b, r)
+        });
+        let ra = initiate(&a.store, &a.id, &mut ca).unwrap();
+        let (b, rb) = t.join().unwrap();
+        (a, b, ra, rb)
+    }
+
+    fn snapshot(s: &Store) -> Vec<Vec<u8>> {
+        let mut all: Vec<Vec<u8>> =
+            s.heads().unwrap().iter().flat_map(|(d, _)| s.events_after(d, None).unwrap()).collect();
+        all.sort();
+        all
+    }
+
+    #[test]
+    fn nodes_end_up_identical_and_second_sync_is_empty() {
+        let mut a = Node::new();
+        let mut b = Node::new();
+        for i in 0..5 {
+            a.post(&format!("a{i}"));
+        }
+        for i in 0..3 {
+            b.post(&format!("b{i}"));
+        }
+        let (a, b, ra, rb) = sync(a, b, None);
+        assert_eq!((ra.received, ra.sent, ra.rejected), (3, 5, 0));
+        assert_eq!((rb.received, rb.sent, rb.rejected), (5, 3, 0));
+        assert_eq!(ra.peer, Some(b.id));
+        assert_eq!(rb.peer, Some(a.id));
+        assert_eq!(snapshot(&a.store), snapshot(&b.store));
+        assert_eq!(snapshot(&a.store).len(), 8);
+        assert_eq!(a.store.feed(100).unwrap().len(), 8);
+        assert!(b.store.feed(100).unwrap().iter().all(|f| f.verified.is_ok()));
+
+        // Second sync transfers nothing.
+        let (a, b, ra, rb) = sync(a, b, None);
+        assert_eq!(ra, SyncReport { peer: Some(b.id), ..SyncReport::default() });
+        assert_eq!(rb, SyncReport { peer: Some(a.id), ..SyncReport::default() });
+
+        // Only new events move after that.
+        let mut a = a;
+        a.post("late");
+        let (_, b, _, rb) = sync(a, b, None);
+        assert_eq!(rb.received, 1);
+        assert_eq!(b.store.feed(100).unwrap().len(), 9);
+    }
+
+    #[test]
+    fn relays_third_party_chains() {
+        // A syncs with B, then B with C: C receives A's posts via B (store-and-forward).
+        let mut a = Node::new();
+        let b = Node::new();
+        let c = Node::new();
+        a.post("from A");
+        let (_, b, _, _) = sync(a, b, None);
+        let (b, c, _, rc) = sync(b, c, None);
+        assert_eq!(rc.received, 1);
+        assert_eq!(snapshot(&b.store), snapshot(&c.store));
+    }
+
+    #[test]
+    fn tampered_event_rejected_valid_ones_still_sync() {
+        // B is malicious: it sends one chain intact and alters the last event of another.
+        let a = Node::new();
+        let mut b = Node::new();
+        let mut c = Node::new(); // a second identity whose chain B holds
+        b.post("b0");
+        b.post("b1");
+        c.post("x0");
+        let target = c.post("x1");
+        // Give B a copy of C's records and events.
+        let (_, b, _, _) = sync(c, b, None);
+        let target_id = *target.id();
+        let hook = Box::new(move |m: Message| match m {
+            Message::Events(evs) => Message::Events(
+                evs.into_iter()
+                    .map(|mut w| {
+                        if SignedEvent::decode(&w).is_ok_and(|e| *e.id() == target_id) {
+                            // Wire ends: content "x1" (3 bytes), then signature (2 + 64).
+                            let n = w.len();
+                            assert_eq!(w[n - 67], b'1');
+                            w[n - 67] = b'2'; // "x1" -> "x2"
+                        }
+                        w
+                    })
+                    .collect(),
+            ),
+            other => other,
+        });
+        let (a, _, ra, _) = sync(a, b, Some(hook));
+        assert_eq!(ra.rejected, 1);
+        assert_eq!(ra.received, 3); // b0, b1, x0
+        let texts: BTreeSet<String> =
+            a.store.feed(100).unwrap().into_iter().map(|f| f.text).collect();
+        assert_eq!(texts, ["b0", "b1", "x0"].into_iter().map(String::from).collect());
+        assert!(!a.store.has_event(&target_id).unwrap());
+    }
+
+    #[test]
+    fn protocol_violations_stop_the_sync() {
+        let a = Node::new();
+        let (mut ca, mut cb) = pair();
+        cb.send(&Message::Done).unwrap(); // instead of Hello
+        assert!(matches!(initiate(&a.store, &a.id, &mut ca), Err(SyncError::Protocol(_))));
+
+        let (mut ca, mut cb) = pair();
+        cb.send(&Message::Hello { version: 99, identity: a.id }).unwrap();
+        assert!(matches!(initiate(&a.store, &a.id, &mut ca), Err(SyncError::Protocol(_))));
+    }
+
+    #[test]
+    fn large_sync_is_split_into_frames() {
+        let mut a = Node::new();
+        let b = Node::new();
+        let big = "x".repeat(60_000);
+        for _ in 0..40 {
+            a.post(&big); // ~2.4 MB in total: needs several 1 MiB frames
+        }
+        let (a, b, ra, rb) = sync(a, b, None);
+        assert_eq!((ra.sent, rb.received), (40, 40));
+        assert_eq!(snapshot(&a.store), snapshot(&b.store));
+    }
+}

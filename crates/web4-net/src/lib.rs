@@ -10,3 +10,4 @@
 
 pub mod lan;
 pub mod proto;
+pub mod sync;
