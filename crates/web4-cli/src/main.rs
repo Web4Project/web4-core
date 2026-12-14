@@ -70,6 +70,8 @@ enum Command {
         no_mdns: bool,
     },
     /// Testing only: corrupt the newest stored post to show tampering is detected
+    /// (built only with the `test-tools` feature)
+    #[cfg(feature = "test-tools")]
     #[command(hide = true)]
     DebugTamper,
 }
@@ -147,6 +149,7 @@ fn run(cli: Cli) -> Res<()> {
         Command::Peers { wait } => peers(wait),
         Command::Sync { peer, wait } => sync_cmd(&load(home)?, peer, wait),
         Command::Serve { port, no_mdns } => serve(&load(home)?, port, no_mdns),
+        #[cfg(feature = "test-tools")]
         Command::DebugTamper => tamper(&load(home)?),
     }
 }
@@ -211,9 +214,14 @@ fn write_secret(path: &std::path::Path, data: &[u8]) -> Res<()> {
 fn issue_cert(node: &Node) -> Res<DeviceCert> {
     let name = node.store.local(K_NAME).map_err(err("database"))?.unwrap_or_default();
     let name = String::from_utf8_lossy(&name);
+    let inception = node
+        .store
+        .inception(&node.id)
+        .map_err(err("database"))?
+        .ok_or("identity record missing from the database")?;
     let cert = DeviceCert::issue(
         &node.identity_keys,
-        node.id,
+        &inception,
         node.device.public(),
         &name,
         now(),
@@ -239,11 +247,14 @@ fn current_cert(node: &Node) -> Res<DeviceCert> {
 }
 
 fn post(node: &Node, text: &str) -> Res<()> {
-    let cert = current_cert(node)?;
-    let head = node.store.chain_head(&cert.id()).map_err(err("database"))?;
+    // Make sure a certificate covers this moment (renews it when needed). The
+    // chain belongs to the device key, so renewal continues the same chain.
+    current_cert(node)?;
+    let device = *node.device.public().as_bytes();
+    let head = node.store.chain_head(&device).map_err(err("database"))?;
     let ev = Event {
         author: node.id,
-        device: cert.id(),
+        device,
         seq: head.map_or(0, |(s, _)| s + 1),
         prev: head.map(|(_, id)| id),
         created_at: now(),
@@ -363,6 +374,7 @@ fn serve(node: &Node, port: u16, no_mdns: bool) -> Res<()> {
     }
 }
 
+#[cfg(feature = "test-tools")]
 fn tamper(node: &Node) -> Res<()> {
     let items = node.store.feed(1).map_err(err("database"))?;
     let item = items.first().ok_or("no posts to tamper with")?;

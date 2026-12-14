@@ -45,15 +45,22 @@ assert Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes_raw(
 nxt = H(v["next_identity_secret"])  # next key commitment = BLAKE3(next public key)
 assert len(inc[6]) == 32 and len(nxt) == 64
 
-# Device certificate.
-cert = cbor2.loads(H(v["device_cert_wire_hex"]))
-assert canon(cert) == H(v["device_cert_wire_hex"]), "cert not canonical"
-assert len(cert) == 8 and cert[0] == 1 and cert[1] == 100 and cert[2] == ident
+# Device certificate: [1, 100, identity, key_event_id, device_key, name, valid_from, valid_until, sig].
+c = v["device_cert"]
+cf = c["fields"]
+cert_wire = H(c["expected_wire_hex"])
+cert = cbor2.loads(cert_wire)
+assert canon(cert) == cert_wire, "cert not canonical"
+want = [cf["version"], cf["kind"], H(cf["identity"]), H(cf["key_event_id"]), H(cf["device_key"]),
+        cf["name"], cf["valid_from"], cf["valid_until"]]
+assert len(cert) == 9 and cert[:8] == want, "cert fields mismatch"
+assert cert[2] == ident and cert[3] == ident, "M1: key_event_id is the inception id"
 cert_id = b3(body(cert))
-assert cert_id.hex() == v["device_cert_id"]
-id_ed_pub.verify(cert[7][MLDSA_SIG:], b"web4-devcert-v1" + cert_id)
+assert cert_id.hex() == c["expected_id"]
+id_ed_pub.verify(cert[8][MLDSA_SIG:], b"web4-devcert-v1" + cert_id)
 dev_pub = Ed25519PrivateKey.from_private_bytes(H(v["device_secret"])).public_key()
-assert dev_pub.public_bytes_raw() == cert[3]
+assert dev_pub.public_bytes_raw() == cert[4]
+assert cf["valid_from"] < cf["valid_until"]
 
 # Events.
 prev = None
@@ -72,7 +79,8 @@ for i, e in enumerate(v["events"]):
     items = cbor2.loads(wire)
     assert canon(items) == wire and len(items) == 10 and items[:9] == fields
     dev_pub.verify(items[9], b"web4-event-v1" + eid)
-    assert fields[2] == cert_id and fields[1] == ident
+    assert fields[2] == dev_pub.public_bytes_raw() and fields[1] == ident  # device = key
+    assert cf["valid_from"] <= fields[5] < cf["valid_until"]  # created_at in window
     assert fields[4] == prev
     prev = eid
 

@@ -115,10 +115,16 @@ fn random_seed() -> Result<Zeroizing<[u8; 32]>, Error> {
 // ---------------------------------------------------------------------------
 
 /// Identity keypair: ML-DSA-65 + Ed25519. Secret parts are wiped on drop.
+///
+/// ML-DSA signatures are **hedged** (FIPS 204 default: fresh randomness is mixed
+/// in), so signing the same message twice gives different, equally valid
+/// signatures. [`Self::deterministic_for_test_vectors`] switches a keypair to the
+/// deterministic variant; use it only to generate reproducible test vectors.
 pub struct HybridKeypair {
     ml: Box<MlSigningKey<MlDsa65>>,
     ed: EdSigningKey,
     public: HybridPublicKey,
+    deterministic: bool,
 }
 
 impl HybridKeypair {
@@ -145,7 +151,7 @@ impl HybridKeypair {
         bytes[..MLDSA_PUBLIC_LEN].copy_from_slice(&ml.verifying_key().encode());
         bytes[MLDSA_PUBLIC_LEN..].copy_from_slice(ed.verifying_key().as_bytes());
         let public = HybridPublicKey::from_bytes(&bytes[..]).expect("freshly encoded key is valid");
-        Self { ml, ed, public }
+        Self { ml, ed, public, deterministic: false }
     }
 
     /// The 64-byte secret (ML-DSA seed || Ed25519 seed). Handle with care.
@@ -163,12 +169,25 @@ impl HybridKeypair {
         &self.public
     }
 
+    /// Use deterministic ML-DSA signing. **Only for generating test vectors**:
+    /// real keys must use the default hedged signing (spec section 2).
+    #[must_use]
+    pub fn deterministic_for_test_vectors(mut self) -> Self {
+        self.deterministic = true;
+        self
+    }
+
     /// Sign `domain || hash` with both algorithms.
     pub fn sign(&self, domain: &str, hash: &Hash) -> Result<HybridSignature, Error> {
         let (buf, len) = message(domain, hash)?;
         let msg = &buf[..len];
-        let ml_sig =
-            self.ml.expanded_key().sign_deterministic(msg, &[]).map_err(|_| Error::BadSignature)?;
+        let key = self.ml.expanded_key();
+        let ml_sig = if self.deterministic {
+            key.sign_deterministic(msg, &[])
+        } else {
+            key.sign_randomized(msg, &[], &mut getrandom::SysRng)
+        }
+        .map_err(|_| Error::Random)?;
         let ed_sig = self.ed.sign(msg);
         let mut out = Box::new([0u8; HYBRID_SIGNATURE_LEN]);
         out[..MLDSA_SIGNATURE_LEN].copy_from_slice(&ml_sig.encode());
@@ -416,6 +435,21 @@ mod tests {
         // Secret survives a round trip and produces the same public key.
         let kp2 = HybridKeypair::from_secret_bytes(&kp.secret_bytes());
         assert_eq!(kp.public(), kp2.public());
+    }
+
+    #[test]
+    fn hybrid_signing_is_hedged_unless_asked() {
+        let secret = HybridKeypair::generate().unwrap().secret_bytes();
+        let h = hash(b"same message");
+        let hedged = HybridKeypair::from_secret_bytes(&secret);
+        let (a, b) = (hedged.sign(D, &h).unwrap(), hedged.sign(D, &h).unwrap());
+        assert_ne!(a, b, "hedged ML-DSA signatures must differ");
+        hedged.public().verify(D, &h, &a).unwrap();
+        hedged.public().verify(D, &h, &b).unwrap();
+
+        let det = HybridKeypair::from_secret_bytes(&secret).deterministic_for_test_vectors();
+        assert_eq!(det.sign(D, &h).unwrap(), det.sign(D, &h).unwrap());
+        hedged.public().verify(D, &h, &det.sign(D, &h).unwrap()).unwrap();
     }
 
     #[test]

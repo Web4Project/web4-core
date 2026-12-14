@@ -84,12 +84,17 @@ fn milestone_1_demo() {
     // Syncing again transfers nothing.
     assert!(ok(&a, &["sync", "--peer", &peer]).contains("sent 0, received 0"));
 
-    // 5. tampering with a stored event makes it rejected.
+    // 5. tampering with a stored event makes it rejected (needs `test-tools`).
     drop(server);
-    ok(&b, &["debug-tamper"]);
-    let feed = ok(&b, &["feed"]);
-    assert!(feed.contains("REJECTED"), "{feed}");
-    assert_eq!(feed.matches("verified").count(), 1, "{feed}");
+    #[cfg(feature = "test-tools")]
+    {
+        ok(&b, &["debug-tamper"]);
+        let feed = ok(&b, &["feed"]);
+        assert!(feed.contains("REJECTED"), "{feed}");
+        assert_eq!(feed.matches("verified").count(), 1, "{feed}");
+    }
+    #[cfg(not(feature = "test-tools"))]
+    assert!(!web4(&b, &["debug-tamper"]).0, "debug-tamper must not exist in normal builds");
 
     // Errors are reported, not panics.
     let (success, _, err) = web4(&dir.join("nobody"), &["post", "x"]);

@@ -26,7 +26,8 @@ cargo test
 cargo run -p web4-cli -- --help
 ```
 
-CI runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test`.
+CI runs `cargo fmt --check`, plus `cargo clippy --all-targets -- -D warnings` and
+`cargo test`, each with and without `--all-features`.
 
 ## Milestone 1 demo
 
@@ -54,8 +55,9 @@ web4 feed                          # both posts, "verified"
 If multicast is blocked on the network, use `web4 sync --peer <B's IP>:47470`.
 Allow TCP port 47470 and UDP 5353 (mDNS) through the firewall on B.
 
-Tampering check (step 5): `web4 debug-tamper` corrupts the newest stored post
-(testing only); `web4 feed` then shows it as `REJECTED`.
+Tampering check (step 5): build with `--features test-tools` to get the hidden
+`web4 debug-tamper` command, which corrupts the newest stored post; `web4 feed`
+then shows it as `REJECTED`. Release builds don't include it.
 
 Several nodes can run on one machine with `--home DIR` (or `WEB4_HOME`).
 `cargo test` runs the whole demo with two nodes on loopback.
