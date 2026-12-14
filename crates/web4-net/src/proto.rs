@@ -8,7 +8,7 @@
 //! | Type | Message | Items |
 //! |---|---|---|
 //! | 0 | `Hello` | protocol version (uint), identity ID (bytes 32) |
-//! | 1 | `Heads` | array of `[device (bytes 32), seq (uint)]` |
+//! | 1 | `Heads` | array of `[device key (bytes 32), seq (uint), event id (bytes 32)]` |
 //! | 2 | `Records` | array of inception records (bytes), array of device certificates (bytes) |
 //! | 3 | `Events` | array of event wire forms (bytes) |
 //! | 4 | `Done` | — |
@@ -34,7 +34,8 @@ pub enum Message {
         identity: IdentityId,
     },
     /// For every device chain held, the highest `seq`.
-    Heads(Vec<(Hash, u64)>),
+    /// The id lets peers notice two different events at the same `seq` (a fork).
+    Heads(Vec<(Hash, u64, Hash)>),
     /// Identity inception records and device certificates (wire forms).
     Records {
         /// Inception records.
@@ -78,10 +79,11 @@ impl Message {
                 cbor::array(&mut out, 2);
                 cbor::uint(&mut out, 1);
                 cbor::array(&mut out, heads.len());
-                for (device, seq) in heads {
-                    cbor::array(&mut out, 2);
+                for (device, seq, id) in heads {
+                    cbor::array(&mut out, 3);
                     cbor::bytes(&mut out, device);
                     cbor::uint(&mut out, *seq);
+                    cbor::bytes(&mut out, id);
                 }
             }
             Message::Records { inceptions, certs } => {
@@ -123,8 +125,8 @@ impl Message {
                     .as_array()?
                     .iter()
                     .map(|h| {
-                        let h = h.array_of(2)?;
-                        Ok((h[0].as_fixed()?, h[1].as_uint()?))
+                        let h = h.array_of(3)?;
+                        Ok((h[0].as_fixed()?, h[1].as_uint()?, h[2].as_fixed()?))
                     })
                     .collect::<Result<_, cbor::Error>>()?;
                 Message::Heads(heads)
@@ -216,7 +218,7 @@ mod tests {
         vec![
             Message::Hello { version: 1, identity: IdentityId([7; 32]) },
             Message::Heads(vec![]),
-            Message::Heads(vec![([1; 32], 0), ([2; 32], 1_000_000)]),
+            Message::Heads(vec![([1; 32], 0, [3; 32]), ([2; 32], 1_000_000, [4; 32])]),
             Message::Records { inceptions: vec![vec![1, 2]], certs: vec![vec![], vec![3]] },
             Message::Events(vec![vec![0xaa; 300]]),
             Message::Done,
@@ -253,15 +255,16 @@ mod tests {
     #[test]
     fn rejects_malformed_messages() {
         let cases: &[&[u8]] = &[
-            &[],                       // empty frame
-            &[0x80],                   // empty array
-            &[0x81, 0x05],             // unknown type
-            &[0x82, 0x04, 0x00],       // Done with extra item
-            &[0x82, 0x00, 0x01],       // Hello missing identity
-            &[0x82, 0x01, 0x81, 0x00], // Heads entry not a pair
-            &[0x82, 0x03, 0x81, 0x00], // Events item not bytes
-            &[0x81, 0x18, 0x04],       // non-canonical type number
-            &[0xa0],                   // map
+            &[],                                   // empty frame
+            &[0x80],                               // empty array
+            &[0x81, 0x05],                         // unknown type
+            &[0x82, 0x04, 0x00],                   // Done with extra item
+            &[0x82, 0x00, 0x01],                   // Hello missing identity
+            &[0x82, 0x01, 0x81, 0x00],             // Heads entry not a triple
+            &[0x82, 0x01, 0x81, 0x82, 0x40, 0x00], // Heads entry missing the id
+            &[0x82, 0x03, 0x81, 0x00],             // Events item not bytes
+            &[0x81, 0x18, 0x04],                   // non-canonical type number
+            &[0xa0],                               // map
         ];
         for c in cases {
             let mut framed = Vec::new();

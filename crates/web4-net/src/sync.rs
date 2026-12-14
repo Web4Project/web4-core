@@ -1,8 +1,11 @@
 //! Chain-head sync (spec 6.1).
 //!
-//! Each device writes one chain, so two nodes only need to compare the highest
-//! `seq` they hold per chain ("heads") and send the rest. The order is fixed so
-//! neither side ever writes while the other is also writing:
+//! Each device key writes one chain, so two nodes only need to compare the
+//! highest event they hold per chain ("heads": device key, `seq`, event id) and
+//! send the rest. Our events *at* the peer's head `seq` that the peer lacks are
+//! sent too, so a fork (two events with the same device and `seq`) is noticed and
+//! both sides keep it as evidence. The order is fixed so neither side ever writes
+//! while the other is also writing:
 //!
 //! 1. Initiator → `Hello`, `Heads`
 //! 2. Responder → `Hello`, `Heads`, then everything the initiator is missing
@@ -15,7 +18,7 @@
 //! are counted and skipped; the rest of the sync carries on.
 
 use crate::proto::{Channel, MAX_FRAME, Message, PROTOCOL_VERSION};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use web4_core::crypto::Hash;
 use web4_core::identity::IdentityId;
@@ -116,9 +119,24 @@ fn expect_hello(ch: &mut impl Channel) -> Result<IdentityId, SyncError> {
     }
 }
 
-fn expect_heads(ch: &mut impl Channel) -> Result<HashMap<Hash, u64>, SyncError> {
+/// The peer's heads: per device, its highest `seq` and the event ids it holds there.
+type PeerHeads = HashMap<Hash, (u64, HashSet<Hash>)>;
+
+fn expect_heads(ch: &mut impl Channel) -> Result<PeerHeads, SyncError> {
     match ch.recv()? {
-        Message::Heads(h) => Ok(h.into_iter().collect()),
+        Message::Heads(h) => {
+            let mut heads = PeerHeads::new();
+            for (device, seq, id) in h {
+                let entry = heads.entry(device).or_insert((seq, HashSet::new()));
+                if seq > entry.0 {
+                    *entry = (seq, HashSet::new());
+                }
+                if seq == entry.0 {
+                    entry.1.insert(id);
+                }
+            }
+            Ok(heads)
+        }
         _ => Err(SyncError::Protocol("expected Heads")),
     }
 }
@@ -127,22 +145,38 @@ fn expect_heads(ch: &mut impl Channel) -> Result<HashMap<Hash, u64>, SyncError> 
 fn send_missing(
     store: &Store,
     ch: &mut impl Channel,
-    theirs: &HashMap<Hash, u64>,
+    theirs: &PeerHeads,
     report: &mut SyncReport,
 ) -> Result<(), SyncError> {
+    // Per chain: everything above the peer's head, plus our events *at* the peer's
+    // head seq that the peer does not have (a fork), so it is detected and kept.
+    let mut tops: Vec<(Hash, u64)> = Vec::new();
+    for (device, seq, _) in store.heads()? {
+        if tops.last().is_none_or(|(d, _)| *d != device) {
+            tops.push((device, seq));
+        }
+    }
     let mut authors = BTreeSet::new();
-    let mut devices = Vec::new();
-    for (device, seq) in store.heads()? {
-        let have = theirs.get(&device).copied();
-        if have.is_some_and(|h| h >= seq) {
+    let mut plan: Vec<(Hash, IdentityId, Vec<Vec<u8>>)> = Vec::new();
+    for (device, top) in tops {
+        let events: Vec<Vec<u8>> = match theirs.get(&device) {
+            None => store.events_from(&device, 0)?.into_iter().map(|(_, _, w)| w).collect(),
+            Some((seq, _)) if *seq > top => continue,
+            Some((seq, ids)) => store
+                .events_from(&device, *seq)?
+                .into_iter()
+                .filter(|(s, id, _)| *s > *seq || !ids.contains(id))
+                .map(|(_, _, w)| w)
+                .collect(),
+        };
+        if events.is_empty() {
             continue;
         }
-        if let Some(author) = store.chain_author(&device)? {
-            authors.insert(author);
-        }
-        devices.push((device, have));
+        let Some(author) = store.chain_author(&device)? else { continue };
+        authors.insert(author);
+        plan.push((device, author, events));
     }
-    if devices.is_empty() {
+    if plan.is_empty() {
         ch.send(&Message::Done)?;
         return Ok(());
     }
@@ -154,12 +188,11 @@ fn send_missing(
     }
     send_chunked(ch, inceptions, |b| Message::Records { inceptions: b, certs: vec![] })?;
     let mut certs = Vec::new();
-    for (d, _) in &devices {
-        certs.extend(store.cert_wire(d)?);
+    for (device, author, _) in &plan {
+        certs.extend(store.cert_wires_for(author, device)?);
     }
     send_chunked(ch, certs, |b| Message::Records { inceptions: vec![], certs: b })?;
-    for (device, have) in &devices {
-        let events = store.events_after(device, *have)?;
+    for (_, _, events) in plan {
         report.sent += events.len();
         send_chunked(ch, events, Message::Events)?;
     }
@@ -279,20 +312,29 @@ mod tests {
             let next = HybridKeypair::generate().unwrap();
             let inc = Inception::create(&keys, next.public()).unwrap();
             let dev = DeviceKeypair::generate().unwrap();
-            let cert =
-                DeviceCert::issue(&keys, inc.id(), dev.public(), "d", T0, DEFAULT_CERT_VALIDITY)
-                    .unwrap();
+            let cert = DeviceCert::issue(&keys, &inc, dev.public(), "d", T0, DEFAULT_CERT_VALIDITY)
+                .unwrap();
             let store = Store::open_in_memory().unwrap();
             store.insert_inception(&inc.encode()).unwrap();
             store.insert_cert(&cert.encode()).unwrap();
             Node { id: inc.id(), store, cert, dev, head: None }
         }
 
+        /// A second node holding the same identity and device key (e.g. a cloned
+        /// device), with its own empty store. Used to create forks.
+        fn twin(&self) -> Node {
+            let store = Store::open_in_memory().unwrap();
+            store.insert_inception(&self.store.inception_wire(&self.id).unwrap().unwrap()).unwrap();
+            store.insert_cert(&self.cert.encode()).unwrap();
+            let dev = DeviceKeypair::from_secret_bytes(&self.dev.secret_bytes());
+            Node { id: self.id, store, cert: self.cert.clone(), dev, head: None }
+        }
+
         fn post(&mut self, text: &str) -> SignedEvent {
             let seq = self.head.map_or(0, |(s, _)| s + 1);
             let ev = Event {
                 author: self.id,
-                device: self.cert.id(),
+                device: *self.dev.public().as_bytes(),
                 seq,
                 prev: self.head.map(|(_, id)| id),
                 created_at: T0 + 100 + seq,
@@ -326,8 +368,15 @@ mod tests {
     }
 
     fn snapshot(s: &Store) -> Vec<Vec<u8>> {
-        let mut all: Vec<Vec<u8>> =
-            s.heads().unwrap().iter().flat_map(|(d, _)| s.events_after(d, None).unwrap()).collect();
+        let mut all: Vec<Vec<u8>> = s
+            .heads()
+            .unwrap()
+            .into_iter()
+            .map(|(d, _, _)| d)
+            .collect::<BTreeSet<_>>()
+            .iter()
+            .flat_map(|d| s.events_after(d, None).unwrap())
+            .collect();
         all.sort();
         all
     }
@@ -414,6 +463,44 @@ mod tests {
             a.store.feed(100).unwrap().into_iter().map(|f| f.text).collect();
         assert_eq!(texts, ["b0", "b1", "x0"].into_iter().map(String::from).collect());
         assert!(!a.store.has_event(&target_id).unwrap());
+    }
+
+    #[test]
+    fn fork_at_equal_seq_is_exchanged_and_kept() {
+        let mut a = Node::new();
+        let mut b = a.twin();
+        a.post("one");
+        b.post("two"); // same device key, same seq 0, different event
+        let (a, b, ra, rb) = sync(a, b, None);
+        assert_eq!((ra.forks, rb.forks), (1, 1));
+        assert_eq!(snapshot(&a.store), snapshot(&b.store));
+        assert_eq!(snapshot(&a.store).len(), 2);
+        let key = *a.dev.public().as_bytes();
+        assert_eq!(a.store.forked_devices().unwrap(), vec![key]);
+        assert_eq!(b.store.forked_devices().unwrap(), vec![key]);
+        assert!(a.store.feed(10).unwrap().is_empty(), "neither fork is authoritative");
+
+        // Syncing again transfers nothing: both heads are now known to both sides.
+        let (_, _, ra, rb) = sync(a, b, None);
+        assert_eq!((ra.sent, rb.sent), (0, 0));
+    }
+
+    #[test]
+    fn fork_after_common_prefix_is_exchanged() {
+        let mut a = Node::new();
+        let mut b = a.twin();
+        let e0 = a.post("shared");
+        b.store.insert_event(e0.wire()).unwrap();
+        b.head = Some((0, *e0.id()));
+        a.post("a1");
+        b.post("b1"); // both at seq 1, different events
+        let (a, b, ra, rb) = sync(a, b, None);
+        assert_eq!((ra.sent, rb.sent), (1, 1), "only the differing head events move");
+        assert_eq!((ra.forks, rb.forks), (1, 1));
+        assert_eq!(snapshot(&a.store), snapshot(&b.store));
+        // The shared post is still shown; the forked position is not.
+        let texts: Vec<String> = a.store.feed(10).unwrap().into_iter().map(|f| f.text).collect();
+        assert_eq!(texts, ["shared"]);
     }
 
     #[test]

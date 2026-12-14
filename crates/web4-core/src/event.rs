@@ -6,14 +6,18 @@
 //!
 //! Validity (spec 4.2) is checked in layers so callers can do the cheap parts first:
 //! 1. [`SignedEvent::decode`] — exact format, canonical encoding, 64 KiB limit.
-//! 2. [`SignedEvent::verify`] — certificate matches, certificate issued by the
-//!    author, `created_at` inside the certificate window, signature valid.
-//! 3. [`check_link`] / [`is_fork`] — `seq`/`prev` chain rules and fork detection.
+//! 2. [`SignedEvent::verify_signature`] — the signature matches the `device` key.
+//! 3. [`SignedEvent::verify`] — plus a certificate from the author for that device
+//!    key whose window contains `created_at` (spec 4.2 rule 3).
+//! 4. [`check_link`] / [`is_fork`] — `seq`/`prev` chain rules and fork detection.
+//!
+//! Events do not name a certificate. Chains belong to the device key, so renewing
+//! a certificate keeps the same chain.
 
 use crate::cbor::{self, Value};
 use crate::identity::{DeviceCert, IdentityId, Inception};
 use crate::{Error, kind};
-use web4_crypto::{DeviceKeypair, DeviceSignature, Hash, hash};
+use web4_crypto::{DeviceKeypair, DevicePublicKey, DeviceSignature, Hash, hash};
 
 /// Signature domain for events.
 pub const DOMAIN_EVENT: &str = "web4-event-v1";
@@ -27,8 +31,8 @@ pub const VERSION: u64 = 1;
 pub struct Event {
     /// 1: identity ID of the author.
     pub author: IdentityId,
-    /// 2: id of the device certificate used.
-    pub device: Hash,
+    /// 2: the device's Ed25519 public key. Device chains belong to this key.
+    pub device: [u8; 32],
     /// 3: position in this device's chain, from 0.
     pub seq: u64,
     /// 4: id of this device's previous event; `None` only when `seq == 0`.
@@ -180,27 +184,44 @@ impl SignedEvent {
         Ok(Self { id: hash(&body), event, signature, wire: wire.to_vec() })
     }
 
-    /// Check spec 4.2 rules 2–3 for this event against its certificate and the
-    /// author's inception record:
-    /// - the certificate is the one named in `device` and belongs to `author`,
+    /// Spec 4.2 rule 2: the signature verifies against the `device` key.
+    /// Cheap; needs no certificate.
+    pub fn verify_signature(&self) -> Result<(), Error> {
+        let key = DevicePublicKey::from_bytes(&self.event.device)?;
+        Ok(key.verify(DOMAIN_EVENT, &self.id, &self.signature)?)
+    }
+
+    /// Spec 4.2 rules 2–3 against one candidate certificate and the author's
+    /// inception record:
+    /// - the device signature is valid,
+    /// - the certificate is for this device key and from `author`,
     /// - the certificate is validly signed by the author's keys,
-    /// - `created_at` lies inside the certificate's validity window,
-    /// - the device signature is valid.
+    /// - `created_at` lies inside the certificate's window. Whether the
+    ///   certificate is valid *now* does not matter, so old posts keep syncing.
     pub fn verify(&self, cert: &DeviceCert, inception: &Inception) -> Result<(), Error> {
+        if inception.id() != self.event.author {
+            return Err(Error::Invalid("identity does not match author"));
+        }
+        self.verify_signature()?;
+        self.check_cert(cert)?;
+        cert.verify(inception)
+    }
+
+    /// The certificate-dependent part of [`Self::verify`], **without** checking the
+    /// certificate's own signature (callers that already verified the certificate,
+    /// such as the store, use this to avoid repeating the costly ML-DSA check).
+    pub fn check_cert(&self, cert: &DeviceCert) -> Result<(), Error> {
         let e = &self.event;
-        if cert.id() != e.device {
-            return Err(Error::Invalid("event names a different certificate"));
-        }
-        if cert.identity != e.author || inception.id() != e.author {
-            return Err(Error::Invalid("certificate or identity does not match author"));
-        }
         if e.kind == kind::KEY_EVENT || e.kind == kind::DEVICE_CERT {
-            return Err(Error::Invalid("key events and certificates are not sent as events"));
+            return Err(Error::Invalid("key events and certificates are records, not events"));
         }
-        cert.verify(inception)?;
-        cert.check_time(e.created_at)?;
-        cert.device.verify(DOMAIN_EVENT, &self.id, &self.signature)?;
-        Ok(())
+        if cert.device.as_bytes() != &e.device {
+            return Err(Error::Invalid("certificate is for a different device key"));
+        }
+        if cert.identity != e.author {
+            return Err(Error::Invalid("certificate does not belong to the author"));
+        }
+        cert.check_time(e.created_at)
     }
 }
 
@@ -252,19 +273,14 @@ mod tests {
         next_secret: &[u8; 64],
         dev_secret: &[u8; 32],
     ) -> Fixture {
-        let keys = HybridKeypair::from_secret_bytes(id_secret);
+        // Deterministic ML-DSA so the test vectors are reproducible.
+        let keys = HybridKeypair::from_secret_bytes(id_secret).deterministic_for_test_vectors();
         let next = HybridKeypair::from_secret_bytes(next_secret);
         let inc = Inception::create(&keys, next.public()).unwrap();
         let dev = DeviceKeypair::from_secret_bytes(dev_secret);
-        let cert = DeviceCert::issue(
-            &keys,
-            inc.id(),
-            dev.public(),
-            "test device",
-            T0,
-            DEFAULT_CERT_VALIDITY,
-        )
-        .unwrap();
+        let cert =
+            DeviceCert::issue(&keys, &inc, dev.public(), "test device", T0, DEFAULT_CERT_VALIDITY)
+                .unwrap();
         Fixture { inc, cert, dev }
     }
 
@@ -281,7 +297,7 @@ mod tests {
     fn note(f: &Fixture, seq: u64, prev: Option<Hash>, text: &str) -> SignedEvent {
         Event {
             author: f.inc.id(),
-            device: f.cert.id(),
+            device: *f.dev.public().as_bytes(),
             seq,
             prev,
             created_at: T0 + 60 + seq,
@@ -343,6 +359,31 @@ mod tests {
             e.created_at = t;
             assert!(e.sign(&f.dev).unwrap().verify(&f.cert, &f.inc).is_err(), "t={t}");
         }
+    }
+
+    #[test]
+    fn old_event_verifies_after_certificate_expired() {
+        // The certificate window [T0, T0+14d) is long past in real time (T0 is in
+        // 2027 here, but nothing consults the clock): only created_at matters.
+        let past: u64 = 1_000_000_000; // 2001
+        let keys = HybridKeypair::generate().unwrap();
+        let next = HybridKeypair::generate().unwrap();
+        let inc = Inception::create(&keys, next.public()).unwrap();
+        let dev = DeviceKeypair::generate().unwrap();
+        let cert = DeviceCert::issue(&keys, &inc, dev.public(), "old", past, 100).unwrap();
+        let mut e = Event {
+            author: inc.id(),
+            device: *dev.public().as_bytes(),
+            seq: 0,
+            prev: None,
+            created_at: past + 50,
+            kind: kind::TEXT_NOTE,
+            tags: vec![],
+            content: b"from 2001".to_vec(),
+        };
+        e.clone().sign(&dev).unwrap().verify(&cert, &inc).unwrap();
+        e.created_at = past + 100; // just outside the window
+        assert!(e.sign(&dev).unwrap().verify(&cert, &inc).is_err());
     }
 
     #[test]
@@ -432,7 +473,7 @@ mod tests {
         let f = fixture_from(&id_secret, &next_secret, &dev_secret);
         let e0 = Event {
             author: f.inc.id(),
-            device: f.cert.id(),
+            device: *f.dev.public().as_bytes(),
             seq: 0,
             prev: None,
             created_at: T0 + 60,
@@ -444,7 +485,7 @@ mod tests {
         .unwrap();
         let e1 = Event {
             author: f.inc.id(),
-            device: f.cert.id(),
+            device: *f.dev.public().as_bytes(),
             seq: 1,
             prev: Some(*e0.id()),
             created_at: T0 + 120,
@@ -506,7 +547,7 @@ mod tests {
                 "{{\n",
                 "  \"description\": \"Web4 event format v1 test vectors (spec-v2 sections 2, 3, 4). ",
                 "All values are lowercase hex unless noted. Hybrid secret = ML-DSA-65 seed (32) || Ed25519 seed (32). ",
-                "ML-DSA-65 signatures use the FIPS 204 deterministic variant with an empty context. ",
+                "ML-DSA-65 signatures here use the FIPS 204 deterministic variant with an empty context so they are reproducible; real keys use hedged signing, which verifies the same way. Event field device is the device Ed25519 public key. ",
                 "Signed messages are ASCII domain || 32-byte id.\",\n",
                 "  \"identity_secret\": \"{}\",\n",
                 "  \"next_identity_secret\": \"{}\",\n",
@@ -514,8 +555,20 @@ mod tests {
                 "  \"identity_id\": \"{}\",\n",
                 "  \"identity_id_bech32m\": \"{}\",\n",
                 "  \"inception_wire_hex\": \"{}\",\n",
-                "  \"device_cert_id\": \"{}\",\n",
-                "  \"device_cert_wire_hex\": \"{}\",\n",
+                "  \"device_cert\": {{\n",
+                "    \"fields\": {{\n",
+                "      \"version\": 1,\n",
+                "      \"kind\": 100,\n",
+                "      \"identity\": \"{}\",\n",
+                "      \"key_event_id\": \"{}\",\n",
+                "      \"device_key\": \"{}\",\n",
+                "      \"name\": \"{}\",\n",
+                "      \"valid_from\": {},\n",
+                "      \"valid_until\": {}\n",
+                "    }},\n",
+                "    \"expected_id\": \"{}\",\n",
+                "    \"expected_wire_hex\": \"{}\"\n",
+                "  }},\n",
                 "  \"events\": [\n{},\n{}\n  ]\n",
                 "}}\n"
             ),
@@ -525,6 +578,12 @@ mod tests {
             hex(&f.inc.id().0),
             f.inc.id(),
             hex(&f.inc.encode()),
+            hex(&f.cert.identity.0),
+            hex(&f.cert.key_event_id),
+            hex(f.cert.device.as_bytes()),
+            f.cert.name,
+            f.cert.valid_from,
+            f.cert.valid_until,
             hex(&f.cert.id()),
             hex(&f.cert.encode()),
             ev(&e0),

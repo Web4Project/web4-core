@@ -7,7 +7,7 @@
 //! | # | Field | Type |
 //! |---|---|---|
 //! | 0 | version | uint `1` |
-//! | 1 | kind | uint `0` (identity key event) |
+//! | 1 | kind | uint `0` (identity key event record) |
 //! | 2 | op | uint `0` = inception (rotate/recover come in milestone 2) |
 //! | 3 | seq | uint `0` |
 //! | 4 | prev | `null` |
@@ -21,21 +21,23 @@
 //!
 //! ## Device certificate (kind 100)
 //!
-//! Wire form, a CBOR array of 8 items:
+//! Wire form, a CBOR array of 9 items:
 //!
 //! | # | Field | Type |
 //! |---|---|---|
 //! | 0 | version | uint `1` |
 //! | 1 | kind | uint `100` |
 //! | 2 | identity | bytes(32) |
-//! | 3 | device | bytes(32): device Ed25519 public key |
-//! | 4 | name | text, at most 64 bytes |
-//! | 5 | valid_from | uint, Unix seconds |
-//! | 6 | valid_until | uint, Unix seconds, after `valid_from` |
-//! | 7 | signature | bytes: hybrid signature by the identity's current keys |
+//! | 3 | key_event_id | bytes(32): key event whose current keys signed this |
+//! | 4 | device | bytes(32): device Ed25519 public key |
+//! | 5 | name | text, at most 64 bytes |
+//! | 6 | valid_from | uint, Unix seconds |
+//! | 7 | valid_until | uint, Unix seconds, after `valid_from` |
+//! | 8 | signature | bytes: hybrid signature by those keys |
 //!
-//! The **certificate id** is BLAKE3 of the encoding of items 0–6. The signature
-//! covers `"web4-devcert-v1" || id`.
+//! The **certificate id** is BLAKE3 of the encoding of items 0–7. The signature
+//! covers `"web4-devcert-v1" || id`. Events do not name a certificate: chains
+//! belong to the device key, so renewing a certificate keeps the same chain.
 
 use crate::cbor::{self, Value};
 use crate::{Error, kind};
@@ -210,6 +212,9 @@ impl Inception {
 pub struct DeviceCert {
     /// Identity that issued the certificate.
     pub identity: IdentityId,
+    /// Id of the key event whose current keys signed this certificate. In
+    /// milestone 1 that is always the inception record, whose id is the identity ID.
+    pub key_event_id: Hash,
     /// The certified device key.
     pub device: DevicePublicKey,
     /// Human-readable device name.
@@ -222,64 +227,85 @@ pub struct DeviceCert {
 }
 
 impl DeviceCert {
-    /// Issue a certificate for `device`, valid from `valid_from` for `validity` seconds.
+    /// Issue a certificate for `device`, signed with the current keys of the
+    /// `key_event` (milestone 1: the inception), valid from `valid_from` for
+    /// `validity` seconds.
     pub fn issue(
         identity_keys: &HybridKeypair,
-        identity: IdentityId,
+        key_event: &Inception,
         device: &DevicePublicKey,
         name: &str,
         valid_from: u64,
         validity: u64,
     ) -> Result<Self, Error> {
         check_name(name)?;
-        let valid_until =
-            valid_from.checked_add(validity).ok_or(Error::Invalid("validity overflows"))?;
         if validity == 0 {
             return Err(Error::Invalid("certificate validity must be positive"));
         }
-        let id = hash(&body(identity, device, name, valid_from, valid_until, 7));
-        let signature = identity_keys.sign(DOMAIN_DEVICE_CERT, &id)?;
-        Ok(Self {
-            identity,
+        let valid_until =
+            valid_from.checked_add(validity).ok_or(Error::Invalid("validity overflows"))?;
+        let mut cert = Self {
+            identity: key_event.id(),
+            key_event_id: key_event.id().0,
             device: *device,
             name: name.to_owned(),
             valid_from,
             valid_until,
-            signature,
-        })
+            signature: HybridSignature::from_bytes(&[0; web4_crypto::HYBRID_SIGNATURE_LEN])?,
+        };
+        cert.signature = identity_keys.sign(DOMAIN_DEVICE_CERT, &cert.id())?;
+        Ok(cert)
     }
 
-    /// Certificate id: BLAKE3 of the unsigned body. Events name their certificate by it.
+    /// Certificate id: BLAKE3 of every field except the signature.
     #[must_use]
     pub fn id(&self) -> Hash {
-        hash(&body(self.identity, &self.device, &self.name, self.valid_from, self.valid_until, 7))
+        hash(&self.body(8))
     }
 
-    /// Check the certificate was issued by the identity defined by `inception`.
+    /// Check the certificate was signed by the current keys of the key event it
+    /// names, and that the key event belongs to the certificate's identity.
     /// Does **not** check the time window; see [`Self::check_time`].
     pub fn verify(&self, inception: &Inception) -> Result<(), Error> {
         if inception.id() != self.identity {
             return Err(Error::Invalid("certificate belongs to a different identity"));
         }
+        // Milestone 1 has no rotation: the only key event is the inception.
+        if self.key_event_id != inception.id().0 {
+            return Err(Error::Invalid("certificate names an unknown key event"));
+        }
         Ok(inception.keys().verify(DOMAIN_DEVICE_CERT, &self.id(), &self.signature)?)
     }
 
-    /// Is `now` (Unix seconds) inside the validity window?
-    pub fn check_time(&self, now: u64) -> Result<(), Error> {
-        if now < self.valid_from {
+    /// Is `t` (Unix seconds) inside the validity window `[valid_from, valid_until)`?
+    pub fn check_time(&self, t: u64) -> Result<(), Error> {
+        if t < self.valid_from {
             return Err(Error::Invalid("certificate not yet valid"));
         }
-        if now >= self.valid_until {
+        if t >= self.valid_until {
             return Err(Error::Invalid("certificate expired"));
         }
         Ok(())
     }
 
-    /// Wire form (8-item CBOR array).
+    fn body(&self, items: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(3500);
+        cbor::array(&mut out, items);
+        cbor::uint(&mut out, VERSION);
+        cbor::uint(&mut out, kind::DEVICE_CERT);
+        cbor::bytes(&mut out, &self.identity.0);
+        cbor::bytes(&mut out, &self.key_event_id);
+        cbor::bytes(&mut out, self.device.as_bytes());
+        cbor::text(&mut out, &self.name);
+        cbor::uint(&mut out, self.valid_from);
+        cbor::uint(&mut out, self.valid_until);
+        out
+    }
+
+    /// Wire form (9-item CBOR array).
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut out =
-            body(self.identity, &self.device, &self.name, self.valid_from, self.valid_until, 8);
+        let mut out = self.body(9);
         cbor::bytes(&mut out, self.signature.as_bytes());
         out
     }
@@ -288,19 +314,20 @@ impl DeviceCert {
     /// [`Self::verify`] to check the signature).
     pub fn decode(wire: &[u8]) -> Result<Self, Error> {
         let v = cbor::decode(wire)?;
-        let f = v.array_of(8)?;
+        let f = v.array_of(9)?;
         if f[0].as_uint()? != VERSION || f[1].as_uint()? != kind::DEVICE_CERT {
             return Err(Error::Invalid("not a device certificate"));
         }
-        let name = f[4].as_text()?;
+        let name = f[5].as_text()?;
         check_name(name)?;
         let me = Self {
             identity: IdentityId(f[2].as_fixed()?),
-            device: DevicePublicKey::from_bytes(f[3].as_bytes()?)?,
+            key_event_id: f[3].as_fixed()?,
+            device: DevicePublicKey::from_bytes(f[4].as_bytes()?)?,
             name: name.to_owned(),
-            valid_from: f[5].as_uint()?,
-            valid_until: f[6].as_uint()?,
-            signature: HybridSignature::from_bytes(f[7].as_bytes()?)?,
+            valid_from: f[6].as_uint()?,
+            valid_until: f[7].as_uint()?,
+            signature: HybridSignature::from_bytes(f[8].as_bytes()?)?,
         };
         if me.valid_until <= me.valid_from {
             return Err(Error::Invalid("certificate window is empty"));
@@ -317,26 +344,6 @@ fn check_name(name: &str) -> Result<(), Error> {
         return Err(Error::Invalid("device name too long or has control characters"));
     }
     Ok(())
-}
-
-fn body(
-    identity: IdentityId,
-    device: &DevicePublicKey,
-    name: &str,
-    valid_from: u64,
-    valid_until: u64,
-    items: usize,
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(3500);
-    cbor::array(&mut out, items);
-    cbor::uint(&mut out, VERSION);
-    cbor::uint(&mut out, kind::DEVICE_CERT);
-    cbor::bytes(&mut out, &identity.0);
-    cbor::bytes(&mut out, device.as_bytes());
-    cbor::text(&mut out, name);
-    cbor::uint(&mut out, valid_from);
-    cbor::uint(&mut out, valid_until);
-    out
 }
 
 #[cfg(test)]
@@ -405,7 +412,7 @@ mod tests {
         let (keys, inc) = identity();
         let dev = DeviceKeypair::generate().unwrap();
         let cert =
-            DeviceCert::issue(&keys, inc.id(), dev.public(), "laptop", T0, DEFAULT_CERT_VALIDITY)
+            DeviceCert::issue(&keys, &inc, dev.public(), "laptop", T0, DEFAULT_CERT_VALIDITY)
                 .unwrap();
         let back = DeviceCert::decode(&cert.encode()).unwrap();
         assert_eq!(back, cert);
@@ -419,11 +426,11 @@ mod tests {
     fn rejects_tampered_cert() {
         let (keys, inc) = identity();
         let dev = DeviceKeypair::generate().unwrap();
-        let mut cert = DeviceCert::issue(&keys, inc.id(), dev.public(), "phone", T0, 3600).unwrap();
+        let mut cert = DeviceCert::issue(&keys, &inc, dev.public(), "phone", T0, 3600).unwrap();
         cert.valid_until += 1_000_000; // extend own validity
         assert!(cert.verify(&inc).is_err());
 
-        let cert = DeviceCert::issue(&keys, inc.id(), dev.public(), "phone", T0, 3600).unwrap();
+        let cert = DeviceCert::issue(&keys, &inc, dev.public(), "phone", T0, 3600).unwrap();
         let mut wire = cert.encode();
         let pos = wire.windows(5).position(|w| w == b"phone").unwrap();
         wire[pos] = b'P';
@@ -436,10 +443,10 @@ mod tests {
         let (keys_b, inc_b) = identity();
         let dev = DeviceKeypair::generate().unwrap();
         // B signs a certificate that claims to be from A.
-        let forged = DeviceCert::issue(&keys_b, inc_a.id(), dev.public(), "x", T0, 60).unwrap();
+        let forged = DeviceCert::issue(&keys_b, &inc_a, dev.public(), "x", T0, 60).unwrap();
         assert!(forged.verify(&inc_a).is_err());
         // A's genuine certificate does not verify against B's identity.
-        let genuine = DeviceCert::issue(&keys_a, inc_a.id(), dev.public(), "x", T0, 60).unwrap();
+        let genuine = DeviceCert::issue(&keys_a, &inc_a, dev.public(), "x", T0, 60).unwrap();
         assert!(genuine.verify(&inc_b).is_err());
     }
 
@@ -447,7 +454,7 @@ mod tests {
     fn rejects_expired_and_early_cert() {
         let (keys, inc) = identity();
         let dev = DeviceKeypair::generate().unwrap();
-        let cert = DeviceCert::issue(&keys, inc.id(), dev.public(), "x", T0, 100).unwrap();
+        let cert = DeviceCert::issue(&keys, &inc, dev.public(), "x", T0, 100).unwrap();
         assert!(cert.check_time(T0 - 1).is_err());
         assert!(cert.check_time(T0 + 100).is_err());
         assert!(cert.check_time(T0 + 10_000).is_err());
@@ -457,9 +464,9 @@ mod tests {
     fn rejects_bad_cert_fields() {
         let (keys, inc) = identity();
         let dev = DeviceKeypair::generate().unwrap();
-        assert!(DeviceCert::issue(&keys, inc.id(), dev.public(), &"n".repeat(65), T0, 60).is_err());
-        assert!(DeviceCert::issue(&keys, inc.id(), dev.public(), "a\nb", T0, 60).is_err());
-        assert!(DeviceCert::issue(&keys, inc.id(), dev.public(), "x", T0, 0).is_err());
+        assert!(DeviceCert::issue(&keys, &inc, dev.public(), &"n".repeat(65), T0, 60).is_err());
+        assert!(DeviceCert::issue(&keys, &inc, dev.public(), "a\nb", T0, 60).is_err());
+        assert!(DeviceCert::issue(&keys, &inc, dev.public(), "x", T0, 0).is_err());
         assert!(DeviceCert::decode(&[0x80]).is_err());
     }
 }

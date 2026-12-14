@@ -16,5 +16,9 @@ web4-core.workspace = true
 web4-net.workspace = true
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 
+[features]
+# Testing helpers (e.g. `web4 debug-tamper`); not part of release builds.
+test-tools = []
+
 [lints]
 workspace = true
