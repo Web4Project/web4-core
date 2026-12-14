@@ -8,6 +8,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+bech32 = { version = "0.12.0", default-features = false, features = ["alloc"] }
 web4-crypto.workspace = true
 
 [lints]
