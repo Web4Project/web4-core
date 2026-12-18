@@ -15,7 +15,8 @@
 //! a certificate keeps the same chain.
 
 use crate::cbor::{self, Value};
-use crate::identity::{DeviceCert, IdentityId, Inception};
+use crate::identity::{DeviceCert, IdentityId};
+use crate::keylog::KeyLog;
 use crate::{Error, kind};
 use web4_crypto::{DeviceKeypair, DevicePublicKey, DeviceSignature, Hash, hash};
 
@@ -192,19 +193,19 @@ impl SignedEvent {
     }
 
     /// Spec 4.2 rules 2–3 against one candidate certificate and the author's
-    /// inception record:
+    /// key event log:
     /// - the device signature is valid,
     /// - the certificate is for this device key and from `author`,
     /// - the certificate is validly signed by the author's keys,
     /// - `created_at` lies inside the certificate's window. Whether the
     ///   certificate is valid *now* does not matter, so old posts keep syncing.
-    pub fn verify(&self, cert: &DeviceCert, inception: &Inception) -> Result<(), Error> {
-        if inception.id() != self.event.author {
+    pub fn verify(&self, cert: &DeviceCert, log: &KeyLog) -> Result<(), Error> {
+        if log.id() != self.event.author {
             return Err(Error::Invalid("identity does not match author"));
         }
         self.verify_signature()?;
         self.check_cert(cert)?;
-        cert.verify(inception)
+        cert.verify(log)
     }
 
     /// The certificate-dependent part of [`Self::verify`], **without** checking the
@@ -257,13 +258,15 @@ pub fn is_fork(a: &SignedEvent, b: &SignedEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity::DEFAULT_CERT_VALIDITY;
+    use crate::identity::{DEFAULT_CERT_VALIDITY, Inception};
+    use crate::keylog::Rotation;
     use web4_crypto::HybridKeypair;
 
     const T0: u64 = 1_800_000_000;
 
     struct Fixture {
         inc: Inception,
+        log: KeyLog,
         cert: DeviceCert,
         dev: DeviceKeypair,
     }
@@ -277,11 +280,12 @@ mod tests {
         let keys = HybridKeypair::from_secret_bytes(id_secret).deterministic_for_test_vectors();
         let next = HybridKeypair::from_secret_bytes(next_secret);
         let inc = Inception::create(&keys, next.public()).unwrap();
+        let log = KeyLog::new(inc.clone());
         let dev = DeviceKeypair::from_secret_bytes(dev_secret);
         let cert =
-            DeviceCert::issue(&keys, &inc, dev.public(), "test device", T0, DEFAULT_CERT_VALIDITY)
+            DeviceCert::issue(&keys, &log, dev.public(), "test device", T0, DEFAULT_CERT_VALIDITY)
                 .unwrap();
-        Fixture { inc, cert, dev }
+        Fixture { inc, log, cert, dev }
     }
 
     fn fixture() -> Fixture {
@@ -319,7 +323,7 @@ mod tests {
         assert_eq!(back, s);
         assert_eq!(back.wire(), s.wire());
         assert_eq!(back.id(), &back.event().id());
-        back.verify(&f.cert, &f.inc).unwrap();
+        back.verify(&f.cert, &f.log).unwrap();
     }
 
     #[test]
@@ -331,15 +335,15 @@ mod tests {
         let pos = wire.windows(5).position(|w| w == b"hello").unwrap();
         wire[pos] = b'j';
         let t = SignedEvent::decode(&wire).unwrap();
-        assert!(matches!(t.verify(&f.cert, &f.inc), Err(Error::Crypto(_))));
+        assert!(matches!(t.verify(&f.cert, &f.log), Err(Error::Crypto(_))));
         // Tamper with the signature itself.
         let mut wire = s.wire().to_vec();
         *wire.last_mut().unwrap() ^= 1;
-        assert!(SignedEvent::decode(&wire).unwrap().verify(&f.cert, &f.inc).is_err());
+        assert!(SignedEvent::decode(&wire).unwrap().verify(&f.cert, &f.log).is_err());
         // A different device's signature.
         let other = fixture();
         let forged = s.event().clone().sign(&other.dev).unwrap();
-        assert!(forged.verify(&f.cert, &f.inc).is_err());
+        assert!(forged.verify(&f.cert, &f.log).is_err());
     }
 
     #[test]
@@ -347,8 +351,8 @@ mod tests {
         let f = fixture();
         let g = fixture();
         let s = note(&f, 0, None, "x");
-        assert!(s.verify(&g.cert, &f.inc).is_err());
-        assert!(s.verify(&f.cert, &g.inc).is_err());
+        assert!(s.verify(&g.cert, &f.log).is_err());
+        assert!(s.verify(&f.cert, &g.log).is_err());
     }
 
     #[test]
@@ -357,7 +361,7 @@ mod tests {
         for t in [T0 - 1, T0 + DEFAULT_CERT_VALIDITY] {
             let mut e = note(&f, 0, None, "x").event().clone();
             e.created_at = t;
-            assert!(e.sign(&f.dev).unwrap().verify(&f.cert, &f.inc).is_err(), "t={t}");
+            assert!(e.sign(&f.dev).unwrap().verify(&f.cert, &f.log).is_err(), "t={t}");
         }
     }
 
@@ -369,8 +373,9 @@ mod tests {
         let keys = HybridKeypair::generate().unwrap();
         let next = HybridKeypair::generate().unwrap();
         let inc = Inception::create(&keys, next.public()).unwrap();
+        let log = KeyLog::new(inc.clone());
         let dev = DeviceKeypair::generate().unwrap();
-        let cert = DeviceCert::issue(&keys, &inc, dev.public(), "old", past, 100).unwrap();
+        let cert = DeviceCert::issue(&keys, &log, dev.public(), "old", past, 100).unwrap();
         let mut e = Event {
             author: inc.id(),
             device: *dev.public().as_bytes(),
@@ -381,9 +386,9 @@ mod tests {
             tags: vec![],
             content: b"from 2001".to_vec(),
         };
-        e.clone().sign(&dev).unwrap().verify(&cert, &inc).unwrap();
+        e.clone().sign(&dev).unwrap().verify(&cert, &log).unwrap();
         e.created_at = past + 100; // just outside the window
-        assert!(e.sign(&dev).unwrap().verify(&cert, &inc).is_err());
+        assert!(e.sign(&dev).unwrap().verify(&cert, &log).is_err());
     }
 
     #[test]
@@ -455,7 +460,7 @@ mod tests {
         // Key events / certificates are not valid as events.
         let mut e = s.event().clone();
         e.kind = kind::DEVICE_CERT;
-        assert!(e.sign(&f.dev).unwrap().verify(&f.cert, &f.inc).is_err());
+        assert!(e.sign(&f.dev).unwrap().verify(&f.cert, &f.log).is_err());
     }
 
     // -----------------------------------------------------------------------
@@ -495,6 +500,12 @@ mod tests {
         }
         .sign(&f.dev)
         .unwrap();
+
+        // Rotation to the committed next keys, which commit to a third pair.
+        let after_secret: [u8; 64] = std::array::from_fn(|i| 0xc0 ^ i as u8);
+        let next = HybridKeypair::from_secret_bytes(&next_secret).deterministic_for_test_vectors();
+        let after = HybridKeypair::from_secret_bytes(&after_secret);
+        let rot = Rotation::create(&f.log, &next, after.public()).unwrap();
 
         let ev = |s: &SignedEvent| {
             let e = s.event();
@@ -569,6 +580,21 @@ mod tests {
                 "    \"expected_id\": \"{}\",\n",
                 "    \"expected_wire_hex\": \"{}\"\n",
                 "  }},\n",
+                "  \"rotation\": {{\n",
+                "    \"fields\": {{\n",
+                "      \"version\": 1,\n",
+                "      \"kind\": 0,\n",
+                "      \"op\": 1,\n",
+                "      \"identity\": \"{}\",\n",
+                "      \"seq\": {},\n",
+                "      \"prev\": \"{}\",\n",
+                "      \"current_keys\": \"the hybrid public key of next_identity_secret\",\n",
+                "      \"next_keys_hash\": \"{}\"\n",
+                "    }},\n",
+                "    \"after_next_identity_secret\": \"{}\",\n",
+                "    \"expected_id\": \"{}\",\n",
+                "    \"expected_wire_hex\": \"{}\"\n",
+                "  }},\n",
                 "  \"events\": [\n{},\n{}\n  ]\n",
                 "}}\n"
             ),
@@ -586,6 +612,13 @@ mod tests {
             f.cert.valid_until,
             hex(&f.cert.id()),
             hex(&f.cert.encode()),
+            hex(&rot.identity().0),
+            rot.seq(),
+            hex(rot.prev()),
+            hex(&after.public().fingerprint()),
+            hex(&after_secret),
+            hex(rot.id()),
+            hex(&rot.encode()),
             ev(&e0),
             ev(&e1),
         )

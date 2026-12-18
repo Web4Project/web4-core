@@ -9,7 +9,7 @@
 //! |---|---|---|
 //! | 0 | `Hello` | protocol version (uint), identity ID (bytes 32) |
 //! | 1 | `Heads` | array of `[device key (bytes 32), seq (uint), event id (bytes 32)]` |
-//! | 2 | `Records` | array of inception records (bytes), array of device certificates (bytes) |
+//! | 2 | `Records` | arrays of wire forms (bytes): inceptions, rotations, device certificates |
 //! | 3 | `Events` | array of event wire forms (bytes) |
 //! | 4 | `Done` | — |
 
@@ -20,8 +20,8 @@ use web4_core::identity::IdentityId;
 
 /// Largest frame accepted or sent: 1 MiB.
 pub const MAX_FRAME: usize = 1024 * 1024;
-/// Sync protocol version.
-pub const PROTOCOL_VERSION: u64 = 1;
+/// Sync protocol version. Version 2 added key events to `Records`.
+pub const PROTOCOL_VERSION: u64 = 2;
 
 /// A sync message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,10 +36,12 @@ pub enum Message {
     /// For every device chain held, the highest `seq`.
     /// The id lets peers notice two different events at the same `seq` (a fork).
     Heads(Vec<(Hash, u64, Hash)>),
-    /// Identity inception records and device certificates (wire forms).
+    /// Identity records (wire forms), in the order they depend on each other.
     Records {
         /// Inception records.
         inceptions: Vec<Vec<u8>>,
+        /// Key events after the inception (rotations).
+        key_events: Vec<Vec<u8>>,
         /// Device certificates.
         certs: Vec<Vec<u8>>,
     },
@@ -86,10 +88,11 @@ impl Message {
                     cbor::bytes(&mut out, id);
                 }
             }
-            Message::Records { inceptions, certs } => {
-                cbor::array(&mut out, 3);
+            Message::Records { inceptions, key_events, certs } => {
+                cbor::array(&mut out, 4);
                 cbor::uint(&mut out, 2);
                 list(&mut out, inceptions);
+                list(&mut out, key_events);
                 list(&mut out, certs);
             }
             Message::Events(events) => {
@@ -132,8 +135,12 @@ impl Message {
                 Message::Heads(heads)
             }
             2 => {
-                need(3)?;
-                Message::Records { inceptions: byte_list(&items[1])?, certs: byte_list(&items[2])? }
+                need(4)?;
+                Message::Records {
+                    inceptions: byte_list(&items[1])?,
+                    key_events: byte_list(&items[2])?,
+                    certs: byte_list(&items[3])?,
+                }
             }
             3 => {
                 need(2)?;
@@ -219,7 +226,11 @@ mod tests {
             Message::Hello { version: 1, identity: IdentityId([7; 32]) },
             Message::Heads(vec![]),
             Message::Heads(vec![([1; 32], 0, [3; 32]), ([2; 32], 1_000_000, [4; 32])]),
-            Message::Records { inceptions: vec![vec![1, 2]], certs: vec![vec![], vec![3]] },
+            Message::Records {
+                inceptions: vec![vec![1, 2]],
+                key_events: vec![vec![4]],
+                certs: vec![vec![], vec![3]],
+            },
             Message::Events(vec![vec![0xaa; 300]]),
             Message::Done,
         ]
@@ -263,6 +274,7 @@ mod tests {
             &[0x82, 0x01, 0x81, 0x00],             // Heads entry not a triple
             &[0x82, 0x01, 0x81, 0x82, 0x40, 0x00], // Heads entry missing the id
             &[0x82, 0x03, 0x81, 0x00],             // Events item not bytes
+            &[0x83, 0x02, 0x80, 0x80],             // Records from protocol version 1
             &[0x81, 0x18, 0x04],                   // non-canonical type number
             &[0xa0],                               // map
         ];

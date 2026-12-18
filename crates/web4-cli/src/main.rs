@@ -214,14 +214,14 @@ fn write_secret(path: &std::path::Path, data: &[u8]) -> Res<()> {
 fn issue_cert(node: &Node) -> Res<DeviceCert> {
     let name = node.store.local(K_NAME).map_err(err("database"))?.unwrap_or_default();
     let name = String::from_utf8_lossy(&name);
-    let inception = node
+    let log = node
         .store
-        .inception(&node.id)
+        .key_log(&node.id)
         .map_err(err("database"))?
         .ok_or("identity record missing from the database")?;
     let cert = DeviceCert::issue(
         &node.identity_keys,
-        &inception,
+        &log,
         node.device.public(),
         &name,
         now(),
