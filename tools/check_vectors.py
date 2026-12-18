@@ -62,6 +62,22 @@ dev_pub = Ed25519PrivateKey.from_private_bytes(H(v["device_secret"])).public_key
 assert dev_pub.public_bytes_raw() == cert[4]
 assert cf["valid_from"] < cf["valid_until"]
 
+# Rotation: [1, 0, op=1, identity, seq, prev, current_keys, next_keys_hash, sig], signed by the new keys.
+r = v["rotation"]
+rf = r["fields"]
+rot_wire = H(r["expected_wire_hex"])
+rot = cbor2.loads(rot_wire)
+assert canon(rot) == rot_wire and len(rot) == 9, "rotation not canonical"
+assert rot[:6] == [rf["version"], rf["kind"], rf["op"], H(rf["identity"]), rf["seq"], H(rf["prev"])]
+assert rot[3] == ident and rot[4] == 1 and rot[5] == ident, "follows the inception"
+assert b3(rot[6]) == inc[6], "pre-rotation: new keys must match the inception's commitment"
+assert rot[7] == H(rf["next_keys_hash"]) and len(rot[7]) == 32
+rot_id = b3(body(rot))
+assert rot_id.hex() == r["expected_id"]
+new_pub = Ed25519PrivateKey.from_private_bytes(nxt[32:]).public_key()
+assert new_pub.public_bytes_raw() == rot[6][MLDSA_PK:]
+new_pub.verify(rot[8][MLDSA_SIG:], b"web4-keyevent-v1" + rot_id)
+
 # Events.
 prev = None
 for i, e in enumerate(v["events"]):
@@ -84,4 +100,4 @@ for i, e in enumerate(v["events"]):
     assert fields[4] == prev
     prev = eid
 
-print(f"OK: inception, certificate and {len(v['events'])} events verified independently")
+print(f"OK: inception, certificate, rotation and {len(v['events'])} events verified independently")

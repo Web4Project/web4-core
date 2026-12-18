@@ -5,10 +5,12 @@
 pub mod cbor;
 pub mod event;
 pub mod identity;
+pub mod keylog;
 pub mod store;
 
 pub use event::{Event, SignedEvent};
 pub use identity::{DeviceCert, IdentityId, Inception};
+pub use keylog::{KeyLog, Rotation};
 pub use web4_crypto as crypto;
 
 /// Record kinds (spec 4.3). Milestone 1 uses 0, 2 and 100.
@@ -44,6 +46,9 @@ pub enum Error {
     Invalid(&'static str),
     /// A record that this one depends on is not known yet.
     Missing(&'static str),
+    /// The identity's key event log is forked: its next keys leaked, and no
+    /// key event from the fork onwards is authoritative.
+    Compromised,
     /// The database failed.
     Storage(String),
 }
@@ -55,6 +60,7 @@ impl std::fmt::Display for Error {
             Error::Crypto(e) => write!(f, "crypto: {e}"),
             Error::Invalid(s) => f.write_str(s),
             Error::Missing(s) => write!(f, "missing {s}"),
+            Error::Compromised => f.write_str("identity compromised: conflicting key rotations"),
             Error::Storage(s) => write!(f, "storage: {s}"),
         }
     }

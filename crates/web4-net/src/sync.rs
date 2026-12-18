@@ -14,6 +14,10 @@
 //! 4. Responder → `Done` once everything is stored, so when [`initiate`] returns
 //!    successfully both sides have committed the transfer
 //!
+//! Key rotations matter even when no events are missing, so each side also sends
+//! every rotation it holds. They are rare and small (about 5 KB), and one the
+//! peer already has costs it a single lookup.
+//!
 //! Every received record is fully validated before it is stored. Invalid ones
 //! are counted and skipped; the rest of the sync carries on.
 
@@ -176,22 +180,33 @@ fn send_missing(
         authors.insert(author);
         plan.push((device, author, events));
     }
-    if plan.is_empty() {
-        ch.send(&Message::Done)?;
-        return Ok(());
-    }
 
-    // Identities, then certificates, then events: each depends on the one before.
+    // Identities, key events, certificates, events: each depends on the one before.
+    let rotated = store.rotated_identities()?;
+    let mut rotations = Vec::new();
+    for id in &rotated {
+        rotations.extend(store.rotation_wires(id)?);
+    }
+    // A rotation is useless without its identity's inception. The peer has that
+    // already if it holds a chain from the identity, or is the identity.
+    let mut known: HashSet<IdentityId> = report.peer.into_iter().collect();
+    for device in theirs.keys() {
+        known.extend(store.chain_author(device)?);
+    }
+    authors.extend(rotated.into_iter().filter(|id| !known.contains(id)));
     let mut inceptions = Vec::new();
     for a in &authors {
         inceptions.extend(store.inception_wire(a)?);
     }
-    send_chunked(ch, inceptions, |b| Message::Records { inceptions: b, certs: vec![] })?;
+    let records =
+        |inceptions, key_events, certs| Message::Records { inceptions, key_events, certs };
+    send_chunked(ch, inceptions, |b| records(b, vec![], vec![]))?;
+    send_chunked(ch, rotations, |b| records(vec![], b, vec![]))?;
     let mut certs = Vec::new();
     for (device, author, _) in &plan {
         certs.extend(store.cert_wires_for(author, device)?);
     }
-    send_chunked(ch, certs, |b| Message::Records { inceptions: vec![], certs: b })?;
+    send_chunked(ch, certs, |b| records(vec![], vec![], b))?;
     for (_, _, events) in plan {
         report.sent += events.len();
         send_chunked(ch, events, Message::Events)?;
@@ -228,9 +243,14 @@ fn send_chunked(
 fn receive(store: &Store, ch: &mut impl Channel, report: &mut SyncReport) -> Result<(), SyncError> {
     loop {
         match ch.recv()? {
-            Message::Records { inceptions, certs } => {
+            Message::Records { inceptions, key_events, certs } => {
                 for w in inceptions {
                     if store.insert_inception(&w).is_err() {
+                        report.rejected += 1;
+                    }
+                }
+                for w in key_events {
+                    if store.insert_rotation(&w).is_err() {
                         report.rejected += 1;
                     }
                 }
@@ -266,6 +286,7 @@ mod tests {
     use web4_core::crypto::{DeviceKeypair, HybridKeypair};
     use web4_core::event::{Event, SignedEvent};
     use web4_core::identity::{DEFAULT_CERT_VALIDITY, DeviceCert, Inception};
+    use web4_core::keylog::{KeyLog, Rotation};
     use web4_core::kind;
 
     const T0: u64 = 1_800_000_000;
@@ -302,6 +323,8 @@ mod tests {
         cert: DeviceCert,
         dev: DeviceKeypair,
         head: Option<(u64, Hash)>,
+        keys: [u8; 64],
+        next: [u8; 64],
     }
 
     impl Node {
@@ -309,13 +332,15 @@ mod tests {
             let keys = HybridKeypair::generate().unwrap();
             let next = HybridKeypair::generate().unwrap();
             let inc = Inception::create(&keys, next.public()).unwrap();
+            let log = KeyLog::new(inc.clone());
             let dev = DeviceKeypair::generate().unwrap();
-            let cert = DeviceCert::issue(&keys, &inc, dev.public(), "d", T0, DEFAULT_CERT_VALIDITY)
+            let cert = DeviceCert::issue(&keys, &log, dev.public(), "d", T0, DEFAULT_CERT_VALIDITY)
                 .unwrap();
             let store = Store::open_in_memory().unwrap();
             store.insert_inception(&inc.encode()).unwrap();
             store.insert_cert(&cert.encode()).unwrap();
-            Node { id: inc.id(), store, cert, dev, head: None }
+            let (keys, next) = (*keys.secret_bytes(), *next.secret_bytes());
+            Node { id: inc.id(), store, cert, dev, head: None, keys, next }
         }
 
         /// A second node holding the same identity and device key (e.g. a cloned
@@ -325,17 +350,43 @@ mod tests {
             store.insert_inception(&self.store.inception_wire(&self.id).unwrap().unwrap()).unwrap();
             store.insert_cert(&self.cert.encode()).unwrap();
             let dev = DeviceKeypair::from_secret_bytes(&self.dev.secret_bytes());
-            Node { id: self.id, store, cert: self.cert.clone(), dev, head: None }
+            let cert = self.cert.clone();
+            Node { id: self.id, store, cert, dev, head: None, keys: self.keys, next: self.next }
+        }
+
+        fn log(&self) -> KeyLog {
+            self.store.key_log(&self.id).unwrap().unwrap()
+        }
+
+        /// Rotate the identity keys to the committed next ones.
+        fn rotate(&mut self) {
+            let new = HybridKeypair::from_secret_bytes(&self.next);
+            let next = HybridKeypair::generate().unwrap();
+            let r = Rotation::create(&self.log(), &new, next.public()).unwrap();
+            self.store.insert_rotation(&r.encode()).unwrap();
+            (self.keys, self.next) = (self.next, *next.secret_bytes());
+        }
+
+        /// Renew the device certificate under the current identity keys.
+        fn renew(&mut self, from: u64) {
+            let keys = HybridKeypair::from_secret_bytes(&self.keys);
+            let dev = self.dev.public();
+            self.cert = DeviceCert::issue(&keys, &self.log(), dev, "d", from, 1000).unwrap();
+            self.store.insert_cert(&self.cert.encode()).unwrap();
         }
 
         fn post(&mut self, text: &str) -> SignedEvent {
+            self.post_at(text, T0 + 100)
+        }
+
+        fn post_at(&mut self, text: &str, base: u64) -> SignedEvent {
             let seq = self.head.map_or(0, |(s, _)| s + 1);
             let ev = Event {
                 author: self.id,
                 device: *self.dev.public().as_bytes(),
                 seq,
                 prev: self.head.map(|(_, id)| id),
-                created_at: T0 + 100 + seq,
+                created_at: base + seq,
                 kind: kind::TEXT_NOTE,
                 tags: vec![],
                 content: text.as_bytes().to_vec(),
@@ -499,6 +550,66 @@ mod tests {
         // The shared post is still shown; the forked position is not.
         let texts: Vec<String> = a.store.feed(10).unwrap().into_iter().map(|f| f.text).collect();
         assert_eq!(texts, ["shared"]);
+    }
+
+    #[test]
+    fn rotations_travel_before_the_certificates_that_need_them() {
+        let mut a = Node::new();
+        let b = Node::new();
+        let c = Node::new();
+        a.post("under the first keys");
+        for _ in 0..3 {
+            a.rotate();
+        }
+        let late = T0 + DEFAULT_CERT_VALIDITY;
+        a.renew(late);
+        a.post_at("under the rotated keys", late);
+        let (a, b, _, rb) = sync(a, b, None);
+        assert_eq!((rb.received, rb.rejected), (2, 0));
+        assert_eq!(b.store.key_log(&a.id).unwrap().unwrap().events().count(), 4);
+        assert!(b.store.feed(10).unwrap().iter().all(|f| f.verified.is_ok()));
+        // And on to a third node that has never met A.
+        let (_, c, _, rc) = sync(b, c, None);
+        assert_eq!((rc.received, rc.rejected), (2, 0));
+        assert_eq!(c.store.key_log(&a.id).unwrap().unwrap().events().count(), 4);
+    }
+
+    #[test]
+    fn rotation_syncs_without_new_events() {
+        let mut a = Node::new();
+        a.post("hi");
+        let (mut a, b, _, _) = sync(a, Node::new(), None);
+        a.rotate();
+        let (mut a, b, ra, rb) = sync(a, b, None);
+        assert_eq!((ra.sent, rb.received, rb.rejected), (0, 0, 0));
+        assert_eq!(b.store.key_log(&a.id).unwrap().unwrap().current().unwrap().seq, 1);
+        // Also in the other direction, and for an identity without any events.
+        a.rotate();
+        let (b, a, _, _) = sync(b, a, None);
+        assert_eq!(b.store.key_log(&a.id).unwrap().unwrap().current().unwrap().seq, 2);
+        let mut quiet = Node::new();
+        quiet.rotate();
+        let (b, quiet, rb, _) = sync(b, quiet, None);
+        assert_eq!(rb.rejected, 0);
+        assert!(b.store.key_log(&quiet.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn key_log_fork_spreads_and_flags_the_identity() {
+        // Two holders of the same next keys rotate differently.
+        let mut a = Node::new();
+        a.post("before");
+        let mut thief = a.twin();
+        a.rotate();
+        thief.rotate();
+        let id = a.id;
+        let (a, thief, ra, rt) = sync(a, thief, None);
+        assert_eq!((ra.rejected, rt.rejected), (0, 0));
+        let (a, c, _, _) = sync(a, Node::new(), None);
+        for n in [&a, &thief, &c] {
+            assert!(n.store.key_log(&id).unwrap().unwrap().compromised());
+            assert!(n.store.feed(10).unwrap()[0].verified.is_ok(), "older posts stay good");
+        }
     }
 
     #[test]

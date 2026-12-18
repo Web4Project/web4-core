@@ -7,15 +7,18 @@
 
 use crate::event::{self, SignedEvent};
 use crate::identity::{DeviceCert, IdentityId, Inception};
+use crate::keylog::{KeyLog, Rotation};
 use crate::{Error, kind};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::cell::RefCell;
+use std::cell::{RefCell, RefMut};
 use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Database layout version (`PRAGMA user_version`).
-const SCHEMA_VERSION: i64 = 1;
+///
+/// Version 2 only adds tables, so a version 1 database is upgraded in place.
+const SCHEMA_VERSION: i64 = 2;
 use std::path::{Path, PathBuf};
 use web4_crypto::Hash;
 
@@ -24,6 +27,13 @@ CREATE TABLE IF NOT EXISTS identities (
     id        BLOB PRIMARY KEY,
     inception BLOB NOT NULL
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS key_events (
+    id       BLOB PRIMARY KEY,
+    identity BLOB NOT NULL,
+    seq      INTEGER NOT NULL,
+    wire     BLOB NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS key_events_by_identity ON key_events (identity, seq);
 CREATE TABLE IF NOT EXISTS certs (
     id          BLOB PRIMARY KEY,
     identity    BLOB NOT NULL,
@@ -76,29 +86,54 @@ pub struct FeedItem {
     /// Post text (lossy UTF-8).
     pub text: String,
     /// `Ok` if the stored bytes still verify; otherwise why they were rejected.
+    /// [`Error::Compromised`] means the post is validly signed, but only under
+    /// identity keys that are contested (see [`KeyLog::contested`]).
     pub verified: Result<(), Error>,
 }
 
 /// The local database.
 pub struct Store {
     db: Connection,
-    /// Identities and certificates this process has already verified while
+    /// Key event logs and certificates this process has already verified while
     /// inserting, so a sync of many events checks each slow post-quantum
-    /// signature once, not once per event.
+    /// signature once, not once per event. Use [`Store::cache`] to reach it.
     verified: RefCell<Verified>,
 }
 
 /// Verification results remembered across events (bounded).
 #[derive(Default)]
 struct Verified {
-    inceptions: HashMap<IdentityId, Arc<Inception>>,
-    certs: HashMap<Hash, Result<(), Error>>,
+    logs: HashMap<IdentityId, Arc<KeyLog>>,
+    /// Per certificate id: `Ok(contested)`, or why it is invalid.
+    certs: HashMap<Hash, Result<bool, Error>>,
+    /// SQLite's `data_version` when the entries were made. It changes when
+    /// another connection commits (e.g. `web4 identity rotate` while `web4 serve`
+    /// is running), and the entries are then out of date.
+    data_version: i64,
 }
 
 impl Verified {
     /// Upper bound on remembered entries of each kind (an ML-DSA public key with
     /// its expanded matrix is ~30 KB, so this caps the cache at a few MB).
     const MAX: usize = 128;
+
+    fn clear(&mut self) {
+        self.logs.clear();
+        self.certs.clear();
+    }
+
+    /// The verified key event log of `identity`, if the identity is stored.
+    fn log(&mut self, store: &Store, id: &IdentityId) -> Result<Option<Arc<KeyLog>>, Error> {
+        if let Some(log) = self.logs.get(id) {
+            return Ok(Some(Arc::clone(log)));
+        }
+        let Some(log) = store.key_log(id)?.map(Arc::new) else { return Ok(None) };
+        if self.logs.len() >= Self::MAX {
+            self.logs.clear();
+        }
+        self.logs.insert(*id, Arc::clone(&log));
+        Ok(Some(log))
+    }
 }
 
 impl std::fmt::Debug for Store {
@@ -180,12 +215,34 @@ impl Store {
                 "BEGIN; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
             ))
             .map_err(sql_err)?;
+        } else if version == 1 {
+            db.execute_batch(&format!(
+                "BEGIN IMMEDIATE; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+            ))
+            .map_err(sql_err)?;
         } else if version != SCHEMA_VERSION {
             return Err(Error::Storage(format!(
                 "database format {version} is not supported (expected {SCHEMA_VERSION})"
             )));
         }
         Ok(Self { db, verified: RefCell::default() })
+    }
+
+    /// The verification cache, emptied first if another process changed the
+    /// database since it was filled.
+    fn cache(&self) -> Result<RefMut<'_, Verified>, Error> {
+        let now: i64 = self
+            .db
+            .prepare_cached("PRAGMA data_version")
+            .map_err(sql_err)?
+            .query_row([], |r| r.get(0))
+            .map_err(sql_err)?;
+        let mut cache = self.verified.borrow_mut();
+        if cache.data_version != now {
+            cache.clear();
+            cache.data_version = now;
+        }
+        Ok(cache)
     }
 
     // -- identities and certificates ---------------------------------------
@@ -217,13 +274,82 @@ impl Store {
             .map_err(sql_err)
     }
 
-    /// Store a device certificate after verifying it against its identity, which
-    /// must already be stored.
+    /// Store a rotation record after verifying it against the identity's key event
+    /// log. The identity and the key event it follows must already be stored.
+    ///
+    /// [`Inserted::Fork`] means another valid key event holds the same `seq`:
+    /// both are kept and the identity is compromised from now on.
+    pub fn insert_rotation(&self, wire: &[u8]) -> Result<Inserted, Error> {
+        let rotation = Rotation::decode(wire)?;
+        let known: bool = self
+            .db
+            .prepare_cached("SELECT EXISTS (SELECT 1 FROM key_events WHERE id = ?1)")
+            .map_err(sql_err)?
+            .query_row([&rotation.id()[..]], |r| r.get(0))
+            .map_err(sql_err)?;
+        if known {
+            return Ok(Inserted::Duplicate);
+        }
+        let identity = *rotation.identity();
+        let (id, seq) = (*rotation.id(), rotation.seq());
+        let mut log = self.key_log(&identity)?.ok_or(Error::Missing("identity of key event"))?;
+        log.add(rotation)?;
+        let n = self
+            .db
+            .prepare_cached(
+                "INSERT OR IGNORE INTO key_events (id, identity, seq, wire) VALUES (?1, ?2, ?3, ?4)",
+            )
+            .map_err(sql_err)?
+            .execute(params![&id[..], &identity.0[..], to_i64(seq)?, wire])
+            .map_err(sql_err)?;
+        // What was verified against the old log may no longer hold.
+        self.verified.borrow_mut().clear();
+        let fork = log.events().filter(|e| e.seq == seq).count() > 1;
+        Ok(match (n, fork) {
+            (0, _) => Inserted::Duplicate,
+            (_, true) => Inserted::Fork,
+            (_, false) => Inserted::New,
+        })
+    }
+
+    /// Raw rotation records of `identity`, in an order they can be applied in.
+    pub fn rotation_wires(&self, identity: &IdentityId) -> Result<Vec<Vec<u8>>, Error> {
+        let mut st = self
+            .db
+            .prepare_cached("SELECT wire FROM key_events WHERE identity = ?1 ORDER BY seq, id")
+            .map_err(sql_err)?;
+        let rows = st.query_map([&identity.0[..]], |r| r.get(0)).map_err(sql_err)?;
+        rows.collect::<Result<_, _>>().map_err(sql_err)
+    }
+
+    /// Identities that have rotated their keys at least once.
+    pub fn rotated_identities(&self) -> Result<Vec<IdentityId>, Error> {
+        let mut st =
+            self.db.prepare_cached("SELECT DISTINCT identity FROM key_events").map_err(sql_err)?;
+        let rows = st.query_map([], |r| r.get::<_, Vec<u8>>(0)).map_err(sql_err)?;
+        rows.map(|r| Ok(IdentityId(hash_col(r.map_err(sql_err)?)?))).collect()
+    }
+
+    /// The key event log of `identity`, verified from the stored bytes: its
+    /// current keys, its key event ids, and whether it is compromised.
+    pub fn key_log(&self, identity: &IdentityId) -> Result<Option<KeyLog>, Error> {
+        let Some(inception) = self.inception(identity)? else { return Ok(None) };
+        let mut log = KeyLog::new(inception);
+        for wire in self.rotation_wires(identity)? {
+            log.add(Rotation::decode(&wire)?)?;
+        }
+        Ok(Some(log))
+    }
+
+    /// Store a device certificate after verifying it against its identity's key
+    /// event log, which must already be stored.
     pub fn insert_cert(&self, wire: &[u8]) -> Result<Inserted, Error> {
         let cert = DeviceCert::decode(wire)?;
-        let inc =
-            self.inception(&cert.identity)?.ok_or(Error::Missing("identity of certificate"))?;
-        cert.verify(&inc)?;
+        let log = self
+            .cache()?
+            .log(self, &cert.identity)?
+            .ok_or(Error::Missing("identity of certificate"))?;
+        cert.verify(&log)?;
         let n = self
             .db
             .prepare_cached(
@@ -299,37 +425,36 @@ impl Store {
     /// Spec 4.2 rules 2–3: signature, plus a certificate from the author for the
     /// device key covering `created_at`. Certificate signatures are checked once
     /// per certificate id and remembered in `cache`.
-    fn check_event(&self, ev: &SignedEvent, cache: &mut Verified) -> Result<(), Error> {
+    ///
+    /// `Ok(true)` means the event is valid but every certificate for it was
+    /// signed under a contested key event. Such events are still stored, so that
+    /// nodes end up with the same data whichever branch they heard of first.
+    fn check_event(&self, ev: &SignedEvent, cache: &mut Verified) -> Result<bool, Error> {
         let e = ev.event();
         ev.verify_signature()?;
-        let inc = match cache.inceptions.get(&e.author) {
-            Some(inc) => Arc::clone(inc),
-            None => {
-                let inc =
-                    Arc::new(self.inception(&e.author)?.ok_or(Error::Missing("author identity"))?);
-                if cache.inceptions.len() >= Verified::MAX {
-                    cache.inceptions.clear();
-                }
-                cache.inceptions.insert(e.author, Arc::clone(&inc));
-                inc
-            }
-        };
+        let log = cache.log(self, &e.author)?.ok_or(Error::Missing("author identity"))?;
         if cache.certs.len() >= Verified::MAX {
             cache.certs.clear();
         }
         let cache = &mut cache.certs;
         let certs = self.certs_covering(&e.author, &e.device, e.created_at)?;
-        let mut why = Error::Missing("certificate covering this event");
+        let verify = |cert: &DeviceCert| {
+            cert.verify(&log)?;
+            Ok(log.get(&cert.key_event_id).is_none_or(|k| log.contested(&k)))
+        };
+        let mut result = Err(Error::Missing("certificate covering this event"));
         for cert in &certs {
             let checked = ev
                 .check_cert(cert)
-                .and_then(|()| cache.entry(cert.id()).or_insert_with(|| cert.verify(&inc)).clone());
+                .and_then(|()| cache.entry(cert.id()).or_insert_with(|| verify(cert)).clone());
             match checked {
-                Ok(()) => return Ok(()),
-                Err(e) => why = e,
+                Ok(false) => return Ok(false),
+                Ok(true) => result = Ok(true),
+                Err(e) if result.is_err() => result = Err(e),
+                Err(_) => {}
             }
         }
-        Err(why)
+        result
     }
 
     // -- events --------------------------------------------------------------
@@ -342,7 +467,7 @@ impl Store {
         if self.has_event(ev.id())? {
             return Ok(Inserted::Duplicate);
         }
-        self.check_event(&ev, &mut self.verified.borrow_mut())?;
+        self.check_event(&ev, &mut *self.cache()?)?;
 
         if let Some(prev) = e.prev {
             let prev_wire = self.event_wire(&prev)?.ok_or(Error::Missing("previous event"))?;
@@ -403,7 +528,7 @@ impl Store {
     /// skipped and the rest are still stored. A database failure aborts the
     /// whole batch.
     pub fn insert_events(&self, wires: &[Vec<u8>]) -> Result<Vec<Result<Inserted, Error>>, Error> {
-        self.db.execute_batch("BEGIN").map_err(sql_err)?;
+        self.db.execute_batch("BEGIN IMMEDIATE").map_err(sql_err)?;
         let mut results = Vec::with_capacity(wires.len());
         for w in wires {
             match self.insert_event(w) {
@@ -556,7 +681,7 @@ impl Store {
             };
             let verified = decoded.and_then(|ev| {
                 // First the signatures, using only what the signed bytes say...
-                self.check_event(&ev, &mut cache)?;
+                let contested = self.check_event(&ev, &mut cache)?;
                 // ...then the indexed columns must agree with the signed bytes.
                 let e = ev.event();
                 if *ev.id() != id
@@ -567,7 +692,7 @@ impl Store {
                 {
                     return Err(Error::Invalid("stored columns do not match the event"));
                 }
-                Ok(())
+                if contested { Err(Error::Compromised) } else { Ok(()) }
             });
             out.push(FeedItem { id, author, created_at: from_i64(created_at)?, text, verified });
         }
@@ -636,7 +761,9 @@ mod tests {
 
     struct Node {
         keys: HybridKeypair,
+        next: HybridKeypair,
         inc: Inception,
+        log: KeyLog,
         cert: DeviceCert,
         dev: DeviceKeypair,
     }
@@ -651,10 +778,11 @@ mod tests {
         let keys = HybridKeypair::generate().unwrap();
         let next = HybridKeypair::generate().unwrap();
         let inc = Inception::create(&keys, next.public()).unwrap();
+        let log = KeyLog::new(inc.clone());
         let dev = DeviceKeypair::generate().unwrap();
         let cert =
-            DeviceCert::issue(&keys, &inc, dev.public(), "d", T0, DEFAULT_CERT_VALIDITY).unwrap();
-        Node { keys, inc, cert, dev }
+            DeviceCert::issue(&keys, &log, dev.public(), "d", T0, DEFAULT_CERT_VALIDITY).unwrap();
+        Node { keys, next, inc, log, cert, dev }
     }
 
     fn post_at(n: &Node, seq: u64, prev: Option<Hash>, text: &str, at: u64) -> SignedEvent {
@@ -733,10 +861,10 @@ mod tests {
         // Certificate 1 covers [T0, T0+100); certificate 2 (same device key) covers
         // [T0+90, T0+1000). Posts under each continue the same chain.
         let mut n = node();
-        n.cert = DeviceCert::issue(&n.keys, &n.inc, n.dev.public(), "d", T0, 100).unwrap();
+        n.cert = DeviceCert::issue(&n.keys, &n.log, n.dev.public(), "d", T0, 100).unwrap();
         let s = store_with(&n);
         let renewed =
-            DeviceCert::issue(&n.keys, &n.inc, n.dev.public(), "d", T0 + 90, 910).unwrap();
+            DeviceCert::issue(&n.keys, &n.log, n.dev.public(), "d", T0 + 90, 910).unwrap();
         s.insert_cert(&renewed.encode()).unwrap();
 
         let e0 = post_at(&n, 0, None, "under cert 1", T0 + 10);
@@ -751,7 +879,7 @@ mod tests {
     #[test]
     fn rejects_event_outside_every_certificate_window() {
         let mut n = node();
-        n.cert = DeviceCert::issue(&n.keys, &n.inc, n.dev.public(), "d", T0, 100).unwrap();
+        n.cert = DeviceCert::issue(&n.keys, &n.log, n.dev.public(), "d", T0, 100).unwrap();
         let s = store_with(&n);
         for t in [T0 - 1, T0 + 100, T0 + 5000] {
             let e = post_at(&n, 0, None, "x", t);
@@ -831,6 +959,131 @@ mod tests {
         // Still usable for single inserts afterwards (no transaction left open).
         let e3 = post(&n, 3, Some(*e2.id()), "d");
         assert_eq!(s.insert_event(e3.wire()).unwrap(), Inserted::New);
+    }
+
+    /// Rotate `n` to its committed next keys; returns the record.
+    fn rotate(n: &mut Node) -> Rotation {
+        let next = HybridKeypair::generate().unwrap();
+        let r = Rotation::create(&n.log, &n.next, next.public()).unwrap();
+        n.log.add(r.clone()).unwrap();
+        n.keys = std::mem::replace(&mut n.next, next);
+        r
+    }
+
+    #[test]
+    fn rotation_updates_the_stored_key_log() {
+        let mut n = node();
+        let s = store_with(&n);
+        let id = n.inc.id();
+        let e0 = post(&n, 0, None, "old keys");
+        s.insert_event(e0.wire()).unwrap(); // fills the cache with the old log
+        let wires: Vec<_> = (0..3).map(|_| rotate(&mut n).encode()).collect();
+        assert_eq!(s.insert_rotation(&wires[1]), Err(Error::Missing("previous key event")));
+        for w in &wires {
+            assert_eq!(s.insert_rotation(w).unwrap(), Inserted::New);
+            assert_eq!(s.insert_rotation(w).unwrap(), Inserted::Duplicate);
+        }
+        assert_eq!(s.rotation_wires(&id).unwrap(), wires);
+        assert_eq!(s.rotated_identities().unwrap(), vec![id]);
+        let log = s.key_log(&id).unwrap().unwrap();
+        assert_eq!(log.current().unwrap().keys, n.keys.public());
+        assert_eq!(log.events().count(), 4);
+
+        // The old certificate still covers events; a new one, under the rotated
+        // keys, is accepted although the old log had been cached.
+        let e1 = post(&n, 1, Some(*e0.id()), "old certificate");
+        s.insert_event(e1.wire()).unwrap();
+        let late = T0 + DEFAULT_CERT_VALIDITY;
+        let cert = DeviceCert::issue(&n.keys, &n.log, n.dev.public(), "d", late, 100).unwrap();
+        s.insert_cert(&cert.encode()).unwrap();
+        let e2 = post_at(&n, 2, Some(*e1.id()), "new certificate", late);
+        s.insert_event(e2.wire()).unwrap();
+        assert!(s.feed(10).unwrap().iter().all(|f| f.verified.is_ok()));
+    }
+
+    #[test]
+    fn rotation_needs_its_identity() {
+        let mut n = node();
+        let r = rotate(&mut n);
+        let s = Store::open_in_memory().unwrap();
+        assert_eq!(s.insert_rotation(&r.encode()), Err(Error::Missing("identity of key event")));
+        assert!(s.insert_rotation(&n.inc.encode()).is_err());
+        assert!(s.key_log(&n.inc.id()).unwrap().is_none());
+    }
+
+    #[test]
+    fn key_log_fork_flags_identity_and_contested_posts() {
+        let mut n = node();
+        let before = n.log.clone();
+        let mine = rotate(&mut n).encode();
+        // A thief who holds the same next keys rotates to keys of their own.
+        let thief_next = HybridKeypair::generate().unwrap();
+        let theirs = Rotation::create(&before, &n.keys, thief_next.public()).unwrap().encode();
+
+        let late = T0 + DEFAULT_CERT_VALIDITY;
+        let cert = DeviceCert::issue(&n.keys, &n.log, n.dev.public(), "d", late, 100).unwrap();
+        let e0 = post(&n, 0, None, "before");
+        let e1 = post_at(&n, 1, Some(*e0.id()), "after", late);
+        // The same data in either order ends in the same state.
+        for (first, second) in [(&mine, &theirs), (&theirs, &mine)] {
+            let s = store_with(&n);
+            assert_eq!(s.insert_rotation(first).unwrap(), Inserted::New);
+            if first == &mine {
+                s.insert_cert(&cert.encode()).unwrap();
+                s.insert_event(e0.wire()).unwrap();
+                s.insert_event(e1.wire()).unwrap();
+                assert!(s.feed(10).unwrap().iter().all(|f| f.verified.is_ok()));
+            }
+            assert_eq!(s.insert_rotation(second).unwrap(), Inserted::Fork);
+            if first != &mine {
+                s.insert_cert(&cert.encode()).unwrap();
+                s.insert_event(e0.wire()).unwrap();
+                s.insert_event(e1.wire()).unwrap();
+            }
+            assert_eq!(s.rotation_wires(&n.inc.id()).unwrap().len(), 2, "both kept");
+            assert!(s.key_log(&n.inc.id()).unwrap().unwrap().compromised());
+            let feed = s.feed(10).unwrap();
+            assert_eq!(feed[0].verified, Err(Error::Compromised));
+            assert_eq!(feed[1].verified, Ok(()), "posts from before the fork stay good");
+        }
+    }
+
+    #[test]
+    fn cache_notices_another_process() {
+        let dir = std::env::temp_dir().join(format!("web4-cache-test-{}", std::process::id()));
+        let path = dir.join("web4.sqlite");
+        let mut n = node();
+        let serve = Store::open(&path).unwrap();
+        serve.insert_inception(&n.inc.encode()).unwrap();
+        serve.insert_cert(&n.cert.encode()).unwrap();
+        let e0 = post(&n, 0, None, "a");
+        serve.insert_event(e0.wire()).unwrap();
+        // A second connection rotates and renews, as `web4` would next to `serve`.
+        let late = T0 + DEFAULT_CERT_VALIDITY;
+        let cli = Store::open(&path).unwrap();
+        cli.insert_rotation(&rotate(&mut n).encode()).unwrap();
+        let cert = DeviceCert::issue(&n.keys, &n.log, n.dev.public(), "d", late, 100).unwrap();
+        cli.insert_cert(&cert.encode()).unwrap();
+        let e1 = post_at(&n, 1, Some(*e0.id()), "b", late);
+        assert_eq!(serve.insert_event(e1.wire()).unwrap(), Inserted::New);
+        drop((serve, cli));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn version_1_database_is_upgraded() {
+        let dir = std::env::temp_dir().join(format!("web4-v1-test-{}", std::process::id()));
+        let path = dir.join("web4.sqlite");
+        let mut n = node();
+        {
+            let s = Store::open(&path).unwrap();
+            s.insert_inception(&n.inc.encode()).unwrap();
+            s.db.execute_batch("DROP TABLE key_events; PRAGMA user_version = 1;").unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.insert_rotation(&rotate(&mut n).encode()).unwrap(), Inserted::New);
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

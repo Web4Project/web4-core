@@ -8,7 +8,7 @@
 //! |---|---|---|
 //! | 0 | version | uint `1` |
 //! | 1 | kind | uint `0` (identity key event record) |
-//! | 2 | op | uint `0` = inception (rotate/recover come in milestone 2) |
+//! | 2 | op | uint `0` = inception (rotations: [`crate::keylog`]) |
 //! | 3 | seq | uint `0` |
 //! | 4 | prev | `null` |
 //! | 5 | keys | bytes: current hybrid public key |
@@ -40,6 +40,7 @@
 //! belong to the device key, so renewing a certificate keeps the same chain.
 
 use crate::cbor::{self, Value};
+use crate::keylog::KeyLog;
 use crate::{Error, kind};
 use web4_crypto::{DevicePublicKey, Hash, HybridKeypair, HybridPublicKey, HybridSignature, hash};
 
@@ -151,7 +152,7 @@ impl Inception {
         IdentityId(hash(&Self::body(&self.keys, &self.next)))
     }
 
-    /// The identity's current keys (milestone 1 has no rotation yet).
+    /// The identity's first keys. After a rotation use [`KeyLog::current`].
     #[must_use]
     pub fn keys(&self) -> &HybridPublicKey {
         &self.keys
@@ -212,8 +213,7 @@ impl Inception {
 pub struct DeviceCert {
     /// Identity that issued the certificate.
     pub identity: IdentityId,
-    /// Id of the key event whose current keys signed this certificate. In
-    /// milestone 1 that is always the inception record, whose id is the identity ID.
+    /// Id of the key event whose keys signed this certificate.
     pub key_event_id: Hash,
     /// The certified device key.
     pub device: DevicePublicKey,
@@ -227,12 +227,29 @@ pub struct DeviceCert {
 }
 
 impl DeviceCert {
-    /// Issue a certificate for `device`, signed with the current keys of the
-    /// `key_event` (milestone 1: the inception), valid from `valid_from` for
+    /// Issue a certificate for `device`, signed with the identity's current keys
+    /// (`identity_keys` must be exactly those), valid from `valid_from` for
     /// `validity` seconds.
     pub fn issue(
         identity_keys: &HybridKeypair,
-        key_event: &Inception,
+        log: &KeyLog,
+        device: &DevicePublicKey,
+        name: &str,
+        valid_from: u64,
+        validity: u64,
+    ) -> Result<Self, Error> {
+        let current = log.current()?;
+        if identity_keys.public() != current.keys {
+            return Err(Error::Invalid("not the identity's current keys"));
+        }
+        Self::signed(identity_keys, log.id(), *current.id, device, name, valid_from, validity)
+    }
+
+    /// Build and sign a certificate without checking the keys against a log.
+    fn signed(
+        identity_keys: &HybridKeypair,
+        identity: IdentityId,
+        key_event_id: Hash,
         device: &DevicePublicKey,
         name: &str,
         valid_from: u64,
@@ -245,8 +262,8 @@ impl DeviceCert {
         let valid_until =
             valid_from.checked_add(validity).ok_or(Error::Invalid("validity overflows"))?;
         let mut cert = Self {
-            identity: key_event.id(),
-            key_event_id: key_event.id().0,
+            identity,
+            key_event_id,
             device: *device,
             name: name.to_owned(),
             valid_from,
@@ -263,18 +280,18 @@ impl DeviceCert {
         hash(&self.body(8))
     }
 
-    /// Check the certificate was signed by the current keys of the key event it
-    /// names, and that the key event belongs to the certificate's identity.
-    /// Does **not** check the time window; see [`Self::check_time`].
-    pub fn verify(&self, inception: &Inception) -> Result<(), Error> {
-        if inception.id() != self.identity {
+    /// Check the certificate was signed by the keys of the key event it names, and
+    /// that this key event is in the identity's log. A later rotation does not
+    /// invalidate it. Does **not** check the time window (see
+    /// [`Self::check_time`]) or whether the key event is contested (see
+    /// [`KeyLog::contested`]).
+    pub fn verify(&self, log: &KeyLog) -> Result<(), Error> {
+        if log.id() != self.identity {
             return Err(Error::Invalid("certificate belongs to a different identity"));
         }
-        // Milestone 1 has no rotation: the only key event is the inception.
-        if self.key_event_id != inception.id().0 {
-            return Err(Error::Invalid("certificate names an unknown key event"));
-        }
-        Ok(inception.keys().verify(DOMAIN_DEVICE_CERT, &self.id(), &self.signature)?)
+        let key_event =
+            log.get(&self.key_event_id).ok_or(Error::Missing("key event of certificate"))?;
+        Ok(key_event.keys.verify(DOMAIN_DEVICE_CERT, &self.id(), &self.signature)?)
     }
 
     /// Is `t` (Unix seconds) inside the validity window `[valid_from, valid_until)`?
@@ -353,7 +370,12 @@ mod tests {
 
     const T0: u64 = 1_800_000_000;
 
-    fn identity() -> (HybridKeypair, Inception) {
+    fn identity() -> (HybridKeypair, KeyLog) {
+        let (keys, inc) = inception();
+        (keys, inc.into())
+    }
+
+    fn inception() -> (HybridKeypair, Inception) {
         let cur = HybridKeypair::generate().unwrap();
         let next = HybridKeypair::generate().unwrap();
         let inc = Inception::create(&cur, next.public()).unwrap();
@@ -362,7 +384,7 @@ mod tests {
 
     #[test]
     fn same_inception_same_id() {
-        let (_, inc) = identity();
+        let (_, inc) = inception();
         let wire = inc.encode();
         let again = Inception::decode(&wire).unwrap();
         assert_eq!(inc.id(), again.id());
@@ -381,7 +403,7 @@ mod tests {
 
     #[test]
     fn bech32_round_trip_and_rejects() {
-        let (_, inc) = identity();
+        let (_, inc) = inception();
         let id = inc.id();
         let s = id.to_bech32();
         assert!(s.starts_with("w4id1"));
@@ -400,7 +422,7 @@ mod tests {
 
     #[test]
     fn rejects_tampered_inception() {
-        let (_, inc) = identity();
+        let (_, inc) = inception();
         let mut wire = inc.encode();
         let i = wire.len() - 4000; // inside the key bytes
         wire[i] ^= 1;
@@ -409,52 +431,54 @@ mod tests {
 
     #[test]
     fn cert_round_trip() {
-        let (keys, inc) = identity();
+        let (keys, log) = identity();
         let dev = DeviceKeypair::generate().unwrap();
         let cert =
-            DeviceCert::issue(&keys, &inc, dev.public(), "laptop", T0, DEFAULT_CERT_VALIDITY)
+            DeviceCert::issue(&keys, &log, dev.public(), "laptop", T0, DEFAULT_CERT_VALIDITY)
                 .unwrap();
         let back = DeviceCert::decode(&cert.encode()).unwrap();
         assert_eq!(back, cert);
         assert_eq!(back.id(), cert.id());
-        back.verify(&inc).unwrap();
+        back.verify(&log).unwrap();
         back.check_time(T0).unwrap();
         back.check_time(T0 + DEFAULT_CERT_VALIDITY - 1).unwrap();
     }
 
     #[test]
     fn rejects_tampered_cert() {
-        let (keys, inc) = identity();
+        let (keys, log) = identity();
         let dev = DeviceKeypair::generate().unwrap();
-        let mut cert = DeviceCert::issue(&keys, &inc, dev.public(), "phone", T0, 3600).unwrap();
+        let mut cert = DeviceCert::issue(&keys, &log, dev.public(), "phone", T0, 3600).unwrap();
         cert.valid_until += 1_000_000; // extend own validity
-        assert!(cert.verify(&inc).is_err());
+        assert!(cert.verify(&log).is_err());
 
-        let cert = DeviceCert::issue(&keys, &inc, dev.public(), "phone", T0, 3600).unwrap();
+        let cert = DeviceCert::issue(&keys, &log, dev.public(), "phone", T0, 3600).unwrap();
         let mut wire = cert.encode();
         let pos = wire.windows(5).position(|w| w == b"phone").unwrap();
         wire[pos] = b'P';
-        assert!(DeviceCert::decode(&wire).unwrap().verify(&inc).is_err());
+        assert!(DeviceCert::decode(&wire).unwrap().verify(&log).is_err());
     }
 
     #[test]
     fn rejects_cert_from_other_identity() {
-        let (keys_a, inc_a) = identity();
-        let (keys_b, inc_b) = identity();
+        let (keys_a, log_a) = identity();
+        let (keys_b, log_b) = identity();
         let dev = DeviceKeypair::generate().unwrap();
         // B signs a certificate that claims to be from A.
-        let forged = DeviceCert::issue(&keys_b, &inc_a, dev.public(), "x", T0, 60).unwrap();
-        assert!(forged.verify(&inc_a).is_err());
+        assert!(DeviceCert::issue(&keys_b, &log_a, dev.public(), "x", T0, 60).is_err());
+        let a = log_a.id();
+        let forged = DeviceCert::signed(&keys_b, a, a.0, dev.public(), "x", T0, 60).unwrap();
+        assert!(forged.verify(&log_a).is_err());
         // A's genuine certificate does not verify against B's identity.
-        let genuine = DeviceCert::issue(&keys_a, &inc_a, dev.public(), "x", T0, 60).unwrap();
-        assert!(genuine.verify(&inc_b).is_err());
+        let genuine = DeviceCert::issue(&keys_a, &log_a, dev.public(), "x", T0, 60).unwrap();
+        assert!(genuine.verify(&log_b).is_err());
     }
 
     #[test]
     fn rejects_expired_and_early_cert() {
-        let (keys, inc) = identity();
+        let (keys, log) = identity();
         let dev = DeviceKeypair::generate().unwrap();
-        let cert = DeviceCert::issue(&keys, &inc, dev.public(), "x", T0, 100).unwrap();
+        let cert = DeviceCert::issue(&keys, &log, dev.public(), "x", T0, 100).unwrap();
         assert!(cert.check_time(T0 - 1).is_err());
         assert!(cert.check_time(T0 + 100).is_err());
         assert!(cert.check_time(T0 + 10_000).is_err());
@@ -462,11 +486,11 @@ mod tests {
 
     #[test]
     fn rejects_bad_cert_fields() {
-        let (keys, inc) = identity();
+        let (keys, log) = identity();
         let dev = DeviceKeypair::generate().unwrap();
-        assert!(DeviceCert::issue(&keys, &inc, dev.public(), &"n".repeat(65), T0, 60).is_err());
-        assert!(DeviceCert::issue(&keys, &inc, dev.public(), "a\nb", T0, 60).is_err());
-        assert!(DeviceCert::issue(&keys, &inc, dev.public(), "x", T0, 0).is_err());
+        assert!(DeviceCert::issue(&keys, &log, dev.public(), &"n".repeat(65), T0, 60).is_err());
+        assert!(DeviceCert::issue(&keys, &log, dev.public(), "a\nb", T0, 60).is_err());
+        assert!(DeviceCert::issue(&keys, &log, dev.public(), "x", T0, 0).is_err());
         assert!(DeviceCert::decode(&[0x80]).is_err());
     }
 }
