@@ -6,11 +6,13 @@ pub mod cbor;
 pub mod event;
 pub mod identity;
 pub mod keylog;
+pub mod revocation;
 pub mod store;
 
 pub use event::{Event, SignedEvent};
 pub use identity::{DeviceCert, IdentityId, Inception};
 pub use keylog::{KeyLog, Rotation};
+pub use revocation::Revocation;
 pub use web4_crypto as crypto;
 
 /// Record kinds (spec 4.3). Milestone 1 uses 0, 2 and 100.
@@ -49,6 +51,8 @@ pub enum Error {
     /// The identity's key event log is forked: its next keys leaked, and no
     /// key event from the fork onwards is authoritative.
     Compromised,
+    /// The device was revoked by its identity before this was created.
+    Revoked,
     /// The database failed.
     Storage(String),
 }
@@ -61,6 +65,7 @@ impl std::fmt::Display for Error {
             Error::Invalid(s) => f.write_str(s),
             Error::Missing(s) => write!(f, "missing {s}"),
             Error::Compromised => f.write_str("identity compromised: conflicting key rotations"),
+            Error::Revoked => f.write_str("device revoked"),
             Error::Storage(s) => write!(f, "storage: {s}"),
         }
     }

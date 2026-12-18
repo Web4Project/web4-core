@@ -260,6 +260,7 @@ mod tests {
     use super::*;
     use crate::identity::{DEFAULT_CERT_VALIDITY, Inception};
     use crate::keylog::Rotation;
+    use crate::revocation::Revocation;
     use web4_crypto::HybridKeypair;
 
     const T0: u64 = 1_800_000_000;
@@ -507,6 +508,10 @@ mod tests {
         let after = HybridKeypair::from_secret_bytes(&after_secret);
         let rot = Rotation::create(&f.log, &next, after.public()).unwrap();
 
+        // Revocation of the device, signed by the inception's keys.
+        let keys = HybridKeypair::from_secret_bytes(&id_secret).deterministic_for_test_vectors();
+        let rev = Revocation::create(&keys, &f.log, f.dev.public(), T0 + 3600, "lost").unwrap();
+
         let ev = |s: &SignedEvent| {
             let e = s.event();
             let tags = e
@@ -595,6 +600,19 @@ mod tests {
                 "    \"expected_id\": \"{}\",\n",
                 "    \"expected_wire_hex\": \"{}\"\n",
                 "  }},\n",
+                "  \"revocation\": {{\n",
+                "    \"fields\": {{\n",
+                "      \"version\": 1,\n",
+                "      \"kind\": 101,\n",
+                "      \"identity\": \"{}\",\n",
+                "      \"key_event_id\": \"{}\",\n",
+                "      \"device_key\": \"{}\",\n",
+                "      \"revoked_from\": {},\n",
+                "      \"reason\": \"{}\"\n",
+                "    }},\n",
+                "    \"expected_id\": \"{}\",\n",
+                "    \"expected_wire_hex\": \"{}\"\n",
+                "  }},\n",
                 "  \"events\": [\n{},\n{}\n  ]\n",
                 "}}\n"
             ),
@@ -619,6 +637,13 @@ mod tests {
             hex(&after_secret),
             hex(rot.id()),
             hex(&rot.encode()),
+            hex(&rev.identity.0),
+            hex(&rev.key_event_id),
+            hex(rev.device.as_bytes()),
+            rev.revoked_from,
+            rev.reason,
+            hex(&rev.id()),
+            hex(&rev.encode()),
             ev(&e0),
             ev(&e1),
         )

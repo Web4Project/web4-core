@@ -78,6 +78,19 @@ new_pub = Ed25519PrivateKey.from_private_bytes(nxt[32:]).public_key()
 assert new_pub.public_bytes_raw() == rot[6][MLDSA_PK:]
 new_pub.verify(rot[8][MLDSA_SIG:], b"web4-keyevent-v1" + rot_id)
 
+# Revocation: [1, 101, identity, key_event_id, device_key, revoked_from, reason, sig].
+k = v["revocation"]
+kf = k["fields"]
+rev_wire = H(k["expected_wire_hex"])
+rev = cbor2.loads(rev_wire)
+assert canon(rev) == rev_wire and len(rev) == 8, "revocation not canonical"
+assert rev[:7] == [kf["version"], kf["kind"], H(kf["identity"]), H(kf["key_event_id"]),
+                   H(kf["device_key"]), kf["revoked_from"], kf["reason"]]
+assert rev[2] == ident and rev[3] == ident and rev[4] == cert[4]
+rev_id = b3(body(rev))
+assert rev_id.hex() == k["expected_id"]
+id_ed_pub.verify(rev[7][MLDSA_SIG:], b"web4-revoke-v1" + rev_id)
+
 # Events.
 prev = None
 for i, e in enumerate(v["events"]):
@@ -100,4 +113,4 @@ for i, e in enumerate(v["events"]):
     assert fields[4] == prev
     prev = eid
 
-print(f"OK: inception, certificate, rotation and {len(v['events'])} events verified independently")
+print(f"OK: inception, certificate, rotation, revocation and {len(v['events'])} events verified independently")

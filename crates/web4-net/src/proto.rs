@@ -9,7 +9,7 @@
 //! |---|---|---|
 //! | 0 | `Hello` | protocol version (uint), identity ID (bytes 32) |
 //! | 1 | `Heads` | array of `[device key (bytes 32), seq (uint), event id (bytes 32)]` |
-//! | 2 | `Records` | arrays of wire forms (bytes): inceptions, rotations, device certificates |
+//! | 2 | `Records` | arrays of wire forms (bytes): inceptions, rotations, device certificates, device revocations |
 //! | 3 | `Events` | array of event wire forms (bytes) |
 //! | 4 | `Done` | — |
 
@@ -20,7 +20,7 @@ use web4_core::identity::IdentityId;
 
 /// Largest frame accepted or sent: 1 MiB.
 pub const MAX_FRAME: usize = 1024 * 1024;
-/// Sync protocol version. Version 2 added key events to `Records`.
+/// Sync protocol version. Version 2 added key events and revocations to `Records`.
 pub const PROTOCOL_VERSION: u64 = 2;
 
 /// A sync message.
@@ -44,6 +44,8 @@ pub enum Message {
         key_events: Vec<Vec<u8>>,
         /// Device certificates.
         certs: Vec<Vec<u8>>,
+        /// Device revocations.
+        revocations: Vec<Vec<u8>>,
     },
     /// Event wire forms, in `seq` order per device.
     Events(Vec<Vec<u8>>),
@@ -88,12 +90,13 @@ impl Message {
                     cbor::bytes(&mut out, id);
                 }
             }
-            Message::Records { inceptions, key_events, certs } => {
-                cbor::array(&mut out, 4);
+            Message::Records { inceptions, key_events, certs, revocations } => {
+                cbor::array(&mut out, 5);
                 cbor::uint(&mut out, 2);
                 list(&mut out, inceptions);
                 list(&mut out, key_events);
                 list(&mut out, certs);
+                list(&mut out, revocations);
             }
             Message::Events(events) => {
                 cbor::array(&mut out, 2);
@@ -135,11 +138,12 @@ impl Message {
                 Message::Heads(heads)
             }
             2 => {
-                need(4)?;
+                need(5)?;
                 Message::Records {
                     inceptions: byte_list(&items[1])?,
                     key_events: byte_list(&items[2])?,
                     certs: byte_list(&items[3])?,
+                    revocations: byte_list(&items[4])?,
                 }
             }
             3 => {
@@ -230,6 +234,7 @@ mod tests {
                 inceptions: vec![vec![1, 2]],
                 key_events: vec![vec![4]],
                 certs: vec![vec![], vec![3]],
+                revocations: vec![vec![5]],
             },
             Message::Events(vec![vec![0xaa; 300]]),
             Message::Done,

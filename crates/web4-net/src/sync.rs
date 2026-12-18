@@ -14,9 +14,9 @@
 //! 4. Responder → `Done` once everything is stored, so when [`initiate`] returns
 //!    successfully both sides have committed the transfer
 //!
-//! Key rotations matter even when no events are missing, so each side also sends
-//! every rotation it holds. They are rare and small (about 5 KB), and one the
-//! peer already has costs it a single lookup.
+//! Key rotations and device revocations matter even when no events are missing, so
+//! each side also sends every one it holds. They are rare and small (4 to 6 KB),
+//! and cheap for a peer that already has them.
 //!
 //! Every received record is fully validated before it is stored. Invalid ones
 //! are counted and skipped; the rest of the sync carries on.
@@ -164,10 +164,12 @@ fn send_missing(
     let mut plan: Vec<(Hash, IdentityId, Vec<Vec<u8>>)> = Vec::new();
     for (device, top) in tops {
         let events: Vec<Vec<u8>> = match theirs.get(&device) {
-            None => store.events_from(&device, 0)?.into_iter().map(|(_, _, w)| w).collect(),
+            None => {
+                store.relayable_events_from(&device, 0)?.into_iter().map(|(_, _, w)| w).collect()
+            }
             Some((seq, _)) if *seq > top => continue,
             Some((seq, ids)) => store
-                .events_from(&device, *seq)?
+                .relayable_events_from(&device, *seq)?
                 .into_iter()
                 .filter(|(s, id, _)| *s > *seq || !ids.contains(id))
                 .map(|(_, _, w)| w)
@@ -182,31 +184,38 @@ fn send_missing(
     }
 
     // Identities, key events, certificates, events: each depends on the one before.
-    let rotated = store.rotated_identities()?;
+    let amended = store.amended_identities()?;
     let mut rotations = Vec::new();
-    for id in &rotated {
+    let mut revocations = Vec::new();
+    for id in &amended {
         rotations.extend(store.rotation_wires(id)?);
+        revocations.extend(store.revocation_wires(id)?);
     }
-    // A rotation is useless without its identity's inception. The peer has that
+    // These are useless without their identity's inception. The peer has that
     // already if it holds a chain from the identity, or is the identity.
     let mut known: HashSet<IdentityId> = report.peer.into_iter().collect();
     for device in theirs.keys() {
         known.extend(store.chain_author(device)?);
     }
-    authors.extend(rotated.into_iter().filter(|id| !known.contains(id)));
+    authors.extend(amended.into_iter().filter(|id| !known.contains(id)));
     let mut inceptions = Vec::new();
     for a in &authors {
         inceptions.extend(store.inception_wire(a)?);
     }
-    let records =
-        |inceptions, key_events, certs| Message::Records { inceptions, key_events, certs };
-    send_chunked(ch, inceptions, |b| records(b, vec![], vec![]))?;
-    send_chunked(ch, rotations, |b| records(vec![], b, vec![]))?;
     let mut certs = Vec::new();
     for (device, author, _) in &plan {
         certs.extend(store.cert_wires_for(author, device)?);
     }
-    send_chunked(ch, certs, |b| records(vec![], vec![], b))?;
+    let records = |inceptions, key_events, certs, revocations| Message::Records {
+        inceptions,
+        key_events,
+        certs,
+        revocations,
+    };
+    send_chunked(ch, inceptions, |b| records(b, vec![], vec![], vec![]))?;
+    send_chunked(ch, rotations, |b| records(vec![], b, vec![], vec![]))?;
+    send_chunked(ch, certs, |b| records(vec![], vec![], b, vec![]))?;
+    send_chunked(ch, revocations, |b| records(vec![], vec![], vec![], b))?;
     for (_, _, events) in plan {
         report.sent += events.len();
         send_chunked(ch, events, Message::Events)?;
@@ -243,7 +252,7 @@ fn send_chunked(
 fn receive(store: &Store, ch: &mut impl Channel, report: &mut SyncReport) -> Result<(), SyncError> {
     loop {
         match ch.recv()? {
-            Message::Records { inceptions, key_events, certs } => {
+            Message::Records { inceptions, key_events, certs, revocations } => {
                 for w in inceptions {
                     if store.insert_inception(&w).is_err() {
                         report.rejected += 1;
@@ -256,6 +265,11 @@ fn receive(store: &Store, ch: &mut impl Channel, report: &mut SyncReport) -> Res
                 }
                 for w in certs {
                     if store.insert_cert(&w).is_err() {
+                        report.rejected += 1;
+                    }
+                }
+                for w in revocations {
+                    if store.insert_revocation(&w).is_err() {
                         report.rejected += 1;
                     }
                 }
@@ -288,6 +302,7 @@ mod tests {
     use web4_core::identity::{DEFAULT_CERT_VALIDITY, DeviceCert, Inception};
     use web4_core::keylog::{KeyLog, Rotation};
     use web4_core::kind;
+    use web4_core::revocation::Revocation;
 
     const T0: u64 = 1_800_000_000;
 
@@ -592,6 +607,45 @@ mod tests {
         let (b, quiet, rb, _) = sync(b, quiet, None);
         assert_eq!(rb.rejected, 0);
         assert!(b.store.key_log(&quiet.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn revocation_spreads_and_blocks_later_posts() {
+        // `phone` holds the identity's device; `home` holds its identity keys.
+        let mut phone = Node::new();
+        phone.post("before"); // T0 + 100
+        let home = phone.twin();
+        let (phone, home, _, _) = sync(phone, home, None);
+        let (phone, friend, _, _) = sync(phone, Node::new(), None);
+
+        let keys = HybridKeypair::from_secret_bytes(&home.keys);
+        let dev = home.dev.public();
+        let rev = Revocation::create(&keys, &home.log(), dev, T0 + 101, "lost").unwrap();
+        home.store.insert_revocation(&rev.encode()).unwrap();
+        let mut phone = phone;
+        phone.post("after"); // T0 + 101: the phone has not heard yet
+        assert_eq!(phone.store.feed(10).unwrap().len(), 2);
+
+        // The phone offers its new post; home refuses it and passes the revocation on.
+        let (home, phone, rh, _) = sync(home, phone, None);
+        assert_eq!((rh.received, rh.rejected), (0, 1));
+        let texts = |n: &Node| -> Vec<String> {
+            n.store.feed(10).unwrap().into_iter().map(|f| f.text).collect()
+        };
+        assert_eq!(texts(&home), ["before"]);
+        assert_eq!(texts(&phone), ["before"]);
+        // It reaches a friend with no new events, and nothing is offered again.
+        let (home, friend, _, rf) = sync(home, friend, None);
+        assert_eq!((rf.received, rf.rejected), (0, 0));
+        let (phone, friend, rp, rf) = sync(phone, friend, None);
+        assert_eq!((rp.sent, rp.rejected, rf.rejected), (0, 0, 0));
+        assert_eq!(texts(&friend), ["before"]);
+        // A node that starts from nothing gets the old post but not the new one.
+        for n in [home, phone] {
+            let (_, newcomer, _, r) = sync(n, Node::new(), None);
+            assert_eq!((r.received, r.rejected), (1, 0));
+            assert_eq!(texts(&newcomer), ["before"]);
+        }
     }
 
     #[test]
