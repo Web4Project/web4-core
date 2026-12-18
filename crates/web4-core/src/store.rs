@@ -8,6 +8,7 @@
 use crate::event::{self, SignedEvent};
 use crate::identity::{DeviceCert, IdentityId, Inception};
 use crate::keylog::{KeyLog, Rotation};
+use crate::revocation::Revocation;
 use crate::{Error, kind};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -17,8 +18,9 @@ use std::sync::Arc;
 
 /// Database layout version (`PRAGMA user_version`).
 ///
-/// Version 2 only adds tables, so a version 1 database is upgraded in place.
-const SCHEMA_VERSION: i64 = 2;
+/// Versions 2 (key events) and 3 (revocations) only add tables, so older
+/// databases are upgraded in place.
+const SCHEMA_VERSION: i64 = 3;
 use std::path::{Path, PathBuf};
 use web4_crypto::Hash;
 
@@ -43,6 +45,15 @@ CREATE TABLE IF NOT EXISTS certs (
     wire        BLOB NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS certs_by_device ON certs (identity, device, valid_from);
+CREATE TABLE IF NOT EXISTS revocations (
+    id           BLOB PRIMARY KEY,
+    identity     BLOB NOT NULL,
+    device       BLOB NOT NULL,
+    revoked_from INTEGER NOT NULL,
+    wire         BLOB NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS revocations_by_device
+    ON revocations (identity, device, revoked_from);
 CREATE TABLE IF NOT EXISTS events (
     id         BLOB PRIMARY KEY,
     author     BLOB NOT NULL,
@@ -215,7 +226,7 @@ impl Store {
                 "BEGIN; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
             ))
             .map_err(sql_err)?;
-        } else if version == 1 {
+        } else if (1..SCHEMA_VERSION).contains(&version) {
             db.execute_batch(&format!(
                 "BEGIN IMMEDIATE; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
             ))
@@ -322,10 +333,14 @@ impl Store {
         rows.collect::<Result<_, _>>().map_err(sql_err)
     }
 
-    /// Identities that have rotated their keys at least once.
-    pub fn rotated_identities(&self) -> Result<Vec<IdentityId>, Error> {
-        let mut st =
-            self.db.prepare_cached("SELECT DISTINCT identity FROM key_events").map_err(sql_err)?;
+    /// Identities that have rotated their keys or revoked a device.
+    pub fn amended_identities(&self) -> Result<Vec<IdentityId>, Error> {
+        let mut st = self
+            .db
+            .prepare_cached(
+                "SELECT identity FROM key_events UNION SELECT identity FROM revocations",
+            )
+            .map_err(sql_err)?;
         let rows = st.query_map([], |r| r.get::<_, Vec<u8>>(0)).map_err(sql_err)?;
         rows.map(|r| Ok(IdentityId(hash_col(r.map_err(sql_err)?)?))).collect()
     }
@@ -341,14 +356,84 @@ impl Store {
         Ok(Some(log))
     }
 
+    /// Store a device revocation after verifying it against its identity's key
+    /// event log, which must already be stored. It takes effect immediately.
+    ///
+    /// A revocation signed under a contested key event counts too. Otherwise a
+    /// thief could undo one by forking the key event log.
+    pub fn insert_revocation(&self, wire: &[u8]) -> Result<Inserted, Error> {
+        let rev = Revocation::decode(wire)?;
+        let log = self
+            .cache()?
+            .log(self, &rev.identity)?
+            .ok_or(Error::Missing("identity of revocation"))?;
+        rev.verify(&log)?;
+        let n = self
+            .db
+            .prepare_cached(
+                "INSERT OR IGNORE INTO revocations (id, identity, device, revoked_from, wire)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )
+            .map_err(sql_err)?
+            .execute(params![
+                &rev.id()[..],
+                &rev.identity.0[..],
+                &rev.device.as_bytes()[..],
+                to_i64(rev.revoked_from)?,
+                wire
+            ])
+            .map_err(sql_err)?;
+        if n == 0 {
+            return Ok(Inserted::Duplicate);
+        }
+        self.verified.borrow_mut().clear();
+        Ok(Inserted::New)
+    }
+
+    /// Raw revocation records published by `identity`.
+    pub fn revocation_wires(&self, identity: &IdentityId) -> Result<Vec<Vec<u8>>, Error> {
+        let mut st = self
+            .db
+            .prepare_cached("SELECT wire FROM revocations WHERE identity = ?1 ORDER BY id")
+            .map_err(sql_err)?;
+        let rows = st.query_map([&identity.0[..]], |r| r.get(0)).map_err(sql_err)?;
+        rows.collect::<Result<_, _>>().map_err(sql_err)
+    }
+
+    /// If `identity` has revoked `device`: the time from which its events are
+    /// rejected (the earliest, if it was revoked more than once).
+    pub fn revoked_from(
+        &self,
+        identity: &IdentityId,
+        device: &[u8; 32],
+    ) -> Result<Option<u64>, Error> {
+        let t: Option<i64> = self
+            .db
+            .prepare_cached(
+                "SELECT MIN(revoked_from) FROM revocations WHERE identity = ?1 AND device = ?2",
+            )
+            .map_err(sql_err)?
+            .query_row(params![&identity.0[..], &device[..]], |r| r.get(0))
+            .map_err(sql_err)?;
+        t.map(from_i64).transpose()
+    }
+
     /// Store a device certificate after verifying it against its identity's key
-    /// event log, which must already be stored.
+    /// event log, which must already be stored. A certificate that starts at or
+    /// after the device's revocation is refused. Older ones are still needed to
+    /// check the device's older events.
     pub fn insert_cert(&self, wire: &[u8]) -> Result<Inserted, Error> {
         let cert = DeviceCert::decode(wire)?;
         let log = self
             .cache()?
             .log(self, &cert.identity)?
             .ok_or(Error::Missing("identity of certificate"))?;
+        if self
+            .revoked_from(&cert.identity, cert.device.as_bytes())?
+            .is_some_and(|t| cert.valid_from >= t)
+        {
+            return Err(Error::Revoked);
+        }
         cert.verify(&log)?;
         let n = self
             .db
@@ -384,7 +469,8 @@ impl Store {
             .map_err(sql_err)
     }
 
-    /// Raw certificates from `author` for `device`, oldest first.
+    /// Raw certificates from `author` for `device`, oldest first. Certificates that
+    /// start after the device was revoked are left out: nobody accepts them.
     pub fn cert_wires_for(
         &self,
         author: &IdentityId,
@@ -393,7 +479,10 @@ impl Store {
         let mut st = self
             .db
             .prepare_cached(
-                "SELECT wire FROM certs WHERE identity = ?1 AND device = ?2 ORDER BY valid_from, id",
+                "SELECT wire FROM certs c WHERE identity = ?1 AND device = ?2
+                   AND NOT EXISTS (SELECT 1 FROM revocations r WHERE r.identity = c.identity
+                                   AND r.device = c.device AND r.revoked_from <= c.valid_from)
+                 ORDER BY valid_from, id",
             )
             .map_err(sql_err)?;
         let rows =
@@ -432,6 +521,10 @@ impl Store {
     fn check_event(&self, ev: &SignedEvent, cache: &mut Verified) -> Result<bool, Error> {
         let e = ev.event();
         ev.verify_signature()?;
+        // Not cached, so a new revocation applies at once. It is one index lookup.
+        if self.revoked_from(&e.author, &e.device)?.is_some_and(|t| e.created_at >= t) {
+            return Err(Error::Revoked);
+        }
         let log = cache.log(self, &e.author)?.ok_or(Error::Missing("author identity"))?;
         if cache.certs.len() >= Verified::MAX {
             cache.certs.clear();
@@ -611,6 +704,24 @@ impl Store {
         .collect()
     }
 
+    /// Like [`Self::events_from`], without events from after the device was
+    /// revoked. Those are only kept here as evidence; peers would refuse them.
+    pub fn relayable_events_from(
+        &self,
+        device: &Hash,
+        from: u64,
+    ) -> Result<Vec<(u64, Hash, Vec<u8>)>, Error> {
+        let mut events = self.events_from(device, from)?;
+        if let Some(author) = self.chain_author(device)?
+            && let Some(t) = self.revoked_from(&author, device)?
+        {
+            events.retain(|(_, _, w)| {
+                SignedEvent::decode(w).is_ok_and(|ev| ev.event().created_at < t)
+            });
+        }
+        Ok(events)
+    }
+
     /// Wire bytes of `device`'s events with `seq` > `after` (all of them for
     /// `None`), in `seq` order. Fork evidence is included.
     pub fn events_after(&self, device: &Hash, after: Option<u64>) -> Result<Vec<Vec<u8>>, Error> {
@@ -642,7 +753,8 @@ impl Store {
     }
 
     /// Text posts, newest first. Every item's stored bytes are verified again;
-    /// events at a forked position are left out (neither is authoritative).
+    /// events at a forked position are left out (neither is authoritative), and so
+    /// are events from after their device was revoked.
     pub fn feed(&self, limit: usize) -> Result<Vec<FeedItem>, Error> {
         let mut st = self
             .db
@@ -650,6 +762,8 @@ impl Store {
                 "SELECT e.id, e.author, e.device, e.seq, e.created_at, e.wire FROM events e
                  WHERE e.kind = ?1
                    AND (SELECT COUNT(*) FROM events f WHERE f.device = e.device AND f.seq = e.seq) = 1
+                   AND NOT EXISTS (SELECT 1 FROM revocations r WHERE r.identity = e.author
+                                   AND r.device = e.device AND r.revoked_from <= e.created_at)
                  ORDER BY e.created_at DESC, e.id LIMIT ?2",
             )
             .map_err(sql_err)?;
@@ -984,7 +1098,7 @@ mod tests {
             assert_eq!(s.insert_rotation(w).unwrap(), Inserted::Duplicate);
         }
         assert_eq!(s.rotation_wires(&id).unwrap(), wires);
-        assert_eq!(s.rotated_identities().unwrap(), vec![id]);
+        assert_eq!(s.amended_identities().unwrap(), vec![id]);
         let log = s.key_log(&id).unwrap().unwrap();
         assert_eq!(log.current().unwrap().keys, n.keys.public());
         assert_eq!(log.events().count(), 4);
@@ -1048,6 +1162,92 @@ mod tests {
         }
     }
 
+    fn revoke(n: &Node, from: u64) -> Vec<u8> {
+        Revocation::create(&n.keys, &n.log, n.dev.public(), from, "lost").unwrap().encode()
+    }
+
+    #[test]
+    fn revocation_cuts_the_device_off() {
+        let n = node();
+        let s = store_with(&n);
+        let e0 = post_at(&n, 0, None, "before", T0 + 10);
+        let e1 = post_at(&n, 1, Some(*e0.id()), "stored before we knew", T0 + 50);
+        let e2 = post_at(&n, 2, Some(*e1.id()), "arrives later", T0 + 60);
+        s.insert_event(e0.wire()).unwrap();
+        s.insert_event(e1.wire()).unwrap();
+        assert_eq!(s.revoked_from(&n.inc.id(), &n.key()).unwrap(), None);
+
+        let rev = revoke(&n, T0 + 50);
+        assert_eq!(s.insert_revocation(&rev).unwrap(), Inserted::New);
+        assert_eq!(s.insert_revocation(&rev).unwrap(), Inserted::Duplicate);
+        assert_eq!(s.revocation_wires(&n.inc.id()).unwrap(), vec![rev]);
+        assert_eq!(s.insert_event(e2.wire()), Err(Error::Revoked));
+        // Hidden from the feed, but kept, and no longer passed on.
+        let texts: Vec<_> = s.feed(10).unwrap().into_iter().map(|f| (f.text, f.verified)).collect();
+        assert_eq!(texts, [("before".to_owned(), Ok(()))]);
+        assert!(s.has_event(e1.id()).unwrap());
+        assert_eq!(s.relayable_events_from(&n.key(), 0).unwrap().len(), 1);
+
+        // No new certificate. One from before is still accepted, on a node that
+        // heard of the revocation first, because older posts need it.
+        let new = DeviceCert::issue(&n.keys, &n.log, n.dev.public(), "d", T0 + 50, 100).unwrap();
+        assert_eq!(s.insert_cert(&new.encode()), Err(Error::Revoked));
+        let fresh = Store::open_in_memory().unwrap();
+        fresh.insert_inception(&n.inc.encode()).unwrap();
+        fresh.insert_revocation(&revoke(&n, T0 + 50)).unwrap();
+        fresh.insert_cert(&n.cert.encode()).unwrap();
+        assert_eq!(fresh.insert_event(e0.wire()).unwrap(), Inserted::New);
+        assert_eq!(fresh.insert_event(e1.wire()), Err(Error::Revoked));
+
+        // Permanent: a later date changes nothing, an earlier one does.
+        s.insert_revocation(&revoke(&n, T0 + 1000)).unwrap();
+        assert_eq!(s.revoked_from(&n.inc.id(), &n.key()).unwrap(), Some(T0 + 50));
+        s.insert_revocation(&revoke(&n, T0 + 5)).unwrap();
+        assert!(s.feed(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn revocation_by_another_identity_is_refused_or_harmless() {
+        let (n, other) = (node(), node());
+        let s = store_with(&n);
+        let rev = Revocation::create(&other.keys, &other.log, n.dev.public(), T0, "x").unwrap();
+        assert_eq!(
+            s.insert_revocation(&rev.encode()),
+            Err(Error::Missing("identity of revocation"))
+        );
+        // Relabelled as N's: the signature does not match N's keys.
+        let mut forged = rev.clone();
+        (forged.identity, forged.key_event_id) = (n.inc.id(), n.inc.id().0);
+        assert!(matches!(s.insert_revocation(&forged.encode()), Err(Error::Crypto(_))));
+        // Genuine, from an identity that merely names N's device: no effect on N.
+        s.insert_inception(&other.inc.encode()).unwrap();
+        s.insert_revocation(&rev.encode()).unwrap();
+        assert_eq!(s.insert_event(post(&n, 0, None, "x").wire()).unwrap(), Inserted::New);
+        assert_eq!(s.feed(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn key_events_and_revocations_clear_the_cache() {
+        let mut n = node();
+        let s = store_with(&n);
+        let cached = |s: &Store| {
+            let c = s.verified.borrow();
+            (c.logs.len(), c.certs.len())
+        };
+        let e0 = post(&n, 0, None, "a");
+        s.insert_event(e0.wire()).unwrap();
+        assert_eq!(cached(&s), (1, 1));
+        s.insert_rotation(&rotate(&mut n).encode()).unwrap();
+        assert_eq!(cached(&s), (0, 0));
+        let e1 = post(&n, 1, Some(*e0.id()), "b");
+        s.insert_event(e1.wire()).unwrap();
+        assert_eq!(cached(&s), (1, 1));
+        s.insert_revocation(&revoke(&n, T0 + 30)).unwrap();
+        assert_eq!(cached(&s), (0, 0));
+        let e2 = post(&n, 2, Some(*e1.id()), "c");
+        assert_eq!(s.insert_event(e2.wire()), Err(Error::Revoked));
+    }
+
     #[test]
     fn cache_notices_another_process() {
         let dir = std::env::temp_dir().join(format!("web4-cache-test-{}", std::process::id()));
@@ -1078,7 +1278,10 @@ mod tests {
         {
             let s = Store::open(&path).unwrap();
             s.insert_inception(&n.inc.encode()).unwrap();
-            s.db.execute_batch("DROP TABLE key_events; PRAGMA user_version = 1;").unwrap();
+            s.db.execute_batch(
+                "DROP TABLE key_events; DROP TABLE revocations; PRAGMA user_version = 1;",
+            )
+            .unwrap();
         }
         let s = Store::open(&path).unwrap();
         assert_eq!(s.insert_rotation(&rotate(&mut n).encode()).unwrap(), Inserted::New);
