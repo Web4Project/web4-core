@@ -356,7 +356,7 @@ impl DeviceCert {
     }
 }
 
-fn check_name(name: &str) -> Result<(), Error> {
+pub(crate) fn check_name(name: &str) -> Result<(), Error> {
     if name.len() > MAX_DEVICE_NAME || name.chars().any(char::is_control) {
         return Err(Error::Invalid("device name too long or has control characters"));
     }

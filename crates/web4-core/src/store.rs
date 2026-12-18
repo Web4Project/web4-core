@@ -102,6 +102,21 @@ pub struct FeedItem {
     pub verified: Result<(), Error>,
 }
 
+/// One of an identity's devices, as described by its newest certificate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceInfo {
+    /// Device key.
+    pub device: [u8; 32],
+    /// Device name.
+    pub name: String,
+    /// Key event the certificate was signed under.
+    pub key_event_id: Hash,
+    /// End of the certificate's validity (Unix seconds, exclusive).
+    pub valid_until: u64,
+    /// Set if the device was revoked: its events from this time on are rejected.
+    pub revoked_from: Option<u64>,
+}
+
 /// The local database.
 pub struct Store {
     db: Connection,
@@ -488,6 +503,51 @@ impl Store {
         let rows =
             st.query_map(params![&author.0[..], &device[..]], |r| r.get(0)).map_err(sql_err)?;
         rows.collect::<Result<_, _>>().map_err(sql_err)
+    }
+
+    /// The newest certificate (wire form) of each of `identity`'s devices: the one
+    /// that lasts longest. Several, if they end at the same second.
+    pub fn newest_cert_wires(&self, identity: &IdentityId) -> Result<Vec<Vec<u8>>, Error> {
+        let mut st = self
+            .db
+            .prepare_cached(
+                "SELECT wire FROM certs c WHERE identity = ?1 AND valid_until =
+                   (SELECT MAX(valid_until) FROM certs n
+                    WHERE n.identity = c.identity AND n.device = c.device)
+                 ORDER BY device, id",
+            )
+            .map_err(sql_err)?;
+        let rows = st.query_map([&identity.0[..]], |r| r.get(0)).map_err(sql_err)?;
+        rows.collect::<Result<_, _>>().map_err(sql_err)
+    }
+
+    /// Every device `identity` has certified, sorted by name.
+    pub fn devices(&self, identity: &IdentityId) -> Result<Vec<DeviceInfo>, Error> {
+        let Some(log) = self.key_log(identity)? else { return Ok(Vec::new()) };
+        let seq = |key_event: &Hash| log.get(key_event).map(|k| k.seq);
+        let mut devices: Vec<DeviceInfo> = Vec::new();
+        for wire in self.newest_cert_wires(identity)? {
+            let cert = DeviceCert::decode(&wire)?;
+            let device = *cert.device.as_bytes();
+            if let Some(last) = devices.last()
+                && last.device == device
+            {
+                // A tie: the one signed under the later key event is newer.
+                if seq(&last.key_event_id) >= seq(&cert.key_event_id) {
+                    continue;
+                }
+                devices.pop();
+            }
+            devices.push(DeviceInfo {
+                device,
+                name: cert.name,
+                key_event_id: cert.key_event_id,
+                valid_until: cert.valid_until,
+                revoked_from: self.revoked_from(identity, &device)?,
+            });
+        }
+        devices.sort_by(|a, b| (&a.name, a.device).cmp(&(&b.name, b.device)));
+        Ok(devices)
     }
 
     /// Stored certificates from `author` for `device` whose window contains `t`.
@@ -1204,6 +1264,41 @@ mod tests {
         assert_eq!(s.revoked_from(&n.inc.id(), &n.key()).unwrap(), Some(T0 + 50));
         s.insert_revocation(&revoke(&n, T0 + 5)).unwrap();
         assert!(s.feed(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn lists_devices_by_newest_certificate() {
+        let n = node();
+        let s = store_with(&n);
+        let phone = DeviceKeypair::generate().unwrap();
+        let cert = |d: &DeviceKeypair, name, from, len| {
+            DeviceCert::issue(&n.keys, &n.log, d.public(), name, from, len).unwrap().encode()
+        };
+        s.insert_cert(&cert(&phone, "new name", T0 + 50, 100)).unwrap();
+        s.insert_cert(&cert(&phone, "old name", T0, 100)).unwrap();
+        s.insert_revocation(&revoke(&n, T0 + 7)).unwrap();
+        let d = s.devices(&n.inc.id()).unwrap();
+        assert_eq!(d.len(), 2);
+        assert_eq!((d[0].name.as_str(), d[0].device), ("d", n.key()));
+        assert_eq!(d[0].revoked_from, Some(T0 + 7));
+        assert_eq!((d[1].name.as_str(), d[1].valid_until), ("new name", T0 + 150));
+        assert_eq!(d[1].revoked_from, None);
+        assert!(s.devices(&IdentityId([0; 32])).unwrap().is_empty());
+    }
+
+    #[test]
+    fn certificates_ending_together_prefer_the_later_key_event() {
+        let mut n = node();
+        let s = store_with(&n);
+        s.insert_rotation(&rotate(&mut n).encode()).unwrap();
+        let renewed =
+            DeviceCert::issue(&n.keys, &n.log, n.dev.public(), "d", T0, DEFAULT_CERT_VALIDITY)
+                .unwrap();
+        s.insert_cert(&renewed.encode()).unwrap();
+        assert_eq!(s.newest_cert_wires(&n.inc.id()).unwrap().len(), 2);
+        let d = s.devices(&n.inc.id()).unwrap();
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].key_event_id, renewed.key_event_id);
     }
 
     #[test]

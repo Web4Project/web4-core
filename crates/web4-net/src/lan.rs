@@ -66,8 +66,9 @@ impl std::fmt::Debug for Advertiser {
 }
 
 impl Advertiser {
-    /// Advertise `identity` reachable on TCP `port`.
-    pub fn start(identity: &IdentityId, port: u16) -> io::Result<Self> {
+    /// Advertise `identity` reachable on TCP `port`. `device` (a device key
+    /// fingerprint) tells several devices of one identity apart.
+    pub fn start(identity: &IdentityId, device: &str, port: u16) -> io::Result<Self> {
         let daemon = ServiceDaemon::new().map_err(mdns_err)?;
         let mut tag = [0u8; 4];
         web4_core::crypto::random_bytes(&mut tag).map_err(io::Error::other)?;
@@ -75,7 +76,7 @@ impl Advertiser {
         let instance = format!("web4-{hex}");
         let host = format!("{instance}.local.");
         let id = identity.to_bech32();
-        let props = [("id", id.as_str()), ("v", "1")];
+        let props = [("id", id.as_str()), ("dev", device), ("v", "1")];
         let info = ServiceInfo::new(SERVICE_TYPE, &instance, &host, "", port, &props[..])
             .map_err(mdns_err)?
             .enable_addr_auto();
@@ -99,6 +100,8 @@ impl Drop for Advertiser {
 pub struct Peer {
     /// The identity it advertised (if the advertisement was well-formed).
     pub identity: Option<IdentityId>,
+    /// The device fingerprint it advertised.
+    pub device: Option<String>,
     /// Where to reach it.
     pub addrs: Vec<SocketAddr>,
 }
@@ -115,6 +118,7 @@ pub fn discover(wait: Duration, want: usize) -> io::Result<Vec<Peer>> {
         if let ServiceEvent::ServiceResolved(svc) = event {
             let identity =
                 svc.get_property_val_str("id").and_then(|s| IdentityId::from_bech32(s).ok());
+            let device = svc.get_property_val_str("dev").map(str::to_owned);
             let mut addrs: Vec<SocketAddr> = svc
                 .get_addresses_v4()
                 .into_iter()
@@ -124,7 +128,7 @@ pub fn discover(wait: Duration, want: usize) -> io::Result<Vec<Peer>> {
             if addrs.is_empty() {
                 continue;
             }
-            found.insert(svc.fullname.clone(), Peer { identity, addrs });
+            found.insert(svc.fullname.clone(), Peer { identity, device, addrs });
             if want > 0 && found.len() >= want {
                 break;
             }
@@ -173,7 +177,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let a_id = IdentityId([2; 32]);
         let server = serve_once(listener);
-        let advert = Advertiser::start(&a_id, port);
+        let advert = Advertiser::start(&a_id, "dev-a", port);
 
         let mut target = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         match advert {
@@ -181,6 +185,7 @@ mod tests {
                 let peers = discover(Duration::from_secs(4), 1).unwrap_or_default();
                 match peers.iter().find(|p| p.identity == Some(a_id)) {
                     Some(p) => {
+                        assert_eq!(p.device.as_deref(), Some("dev-a"));
                         assert!(p.addrs.iter().all(|a| a.port() == port));
                         // Prefer an address on this machine's interfaces; any works.
                         target = p.addrs[0];

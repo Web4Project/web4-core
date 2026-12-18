@@ -6,6 +6,7 @@ pub mod cbor;
 pub mod event;
 pub mod identity;
 pub mod keylog;
+pub mod link;
 pub mod revocation;
 pub mod store;
 
