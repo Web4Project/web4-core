@@ -1,6 +1,7 @@
 //! `web4` — command-line program for the Web4 network.
 
 mod device;
+mod identity;
 
 use clap::{Parser, Subcommand};
 use std::net::SocketAddr;
@@ -37,7 +38,10 @@ enum Command {
     },
     /// Print this node's identity ID
     Id,
-    /// Link, list and renew the devices of this identity
+    /// Rotate this identity's keys, or show its state
+    #[command(subcommand)]
+    Identity(identity::IdentityCommand),
+    /// Link, list, renew and revoke the devices of this identity
     #[command(subcommand)]
     Device(device::DeviceCommand),
     /// Publish a text post
@@ -95,7 +99,12 @@ fn main() -> ExitCode {
     }
 }
 
+/// Unix time in seconds. Builds with `test-tools` can pretend it is another time.
 fn now() -> u64 {
+    #[cfg(feature = "test-tools")]
+    if let Some(t) = std::env::var("WEB4_TEST_NOW").ok().and_then(|t| t.parse().ok()) {
+        return t;
+    }
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
@@ -145,6 +154,10 @@ fn load(home: PathBuf) -> Res<Node> {
     Ok(Node { store, id, identity_keys, device, home })
 }
 
+fn not_primary() -> String {
+    "this device does not hold the identity keys; do this on the primary device".into()
+}
+
 fn not_init() -> String {
     "not initialised here; run `web4 init` first".into()
 }
@@ -160,6 +173,7 @@ fn run(cli: Cli) -> Res<()> {
             println!("{}", load(home)?.id);
             Ok(())
         }
+        Command::Identity(command) => identity::run(&mut load(home)?, command),
         Command::Device(command) => device::run(home, command),
         Command::Post { text } => post(&load(home)?, &text),
         Command::Feed { limit } => feed(&load(home)?, limit),
@@ -189,8 +203,8 @@ fn init(home: PathBuf, name: Option<String>) -> Res<()> {
     let id = inception.id();
     let device = DeviceKeypair::generate().map_err(err("key generation"))?;
 
-    // The next identity keys only matter at rotation (milestone 2). They belong
-    // offline; for now they are written to a separate owner-only file.
+    // The next identity keys are only needed for `web4 identity rotate`. They
+    // belong offline, so they go into a separate owner-only file.
     let next_path = home.join("next-identity.key");
     write_secret(&next_path, &next_keys.secret_bytes()[..])?;
 
@@ -229,7 +243,7 @@ fn write_secret(path: &std::path::Path, data: &[u8]) -> Res<()> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
     let mut f = opts.open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    f.write_all(data).map_err(|e| format!("{}: {e}", path.display()))
+    f.write_all(data).and_then(|()| f.sync_all()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Sign and store a certificate for one of our identity's devices.
@@ -314,6 +328,7 @@ fn post(node: &Node, text: &str) -> Res<()> {
 }
 
 fn feed(node: &Node, limit: usize) -> Res<()> {
+    identity::warn_if_compromised(node)?;
     let items = node.store.feed(limit).map_err(err("database"))?;
     if items.is_empty() {
         println!("(no posts yet)");
@@ -377,6 +392,7 @@ fn sync_cmd(node: &Node, peer: Option<SocketAddr>, wait: u64) -> Res<()> {
             Err(e) => eprintln!("{label}: sync failed: {e}"),
         }
     }
+    identity::warn_if_compromised(node)?;
     if ok == 0 { Err("sync failed with every peer".into()) } else { Ok(()) }
 }
 
@@ -456,9 +472,51 @@ fn fmt_time(t: u64) -> String {
     format!("{y:04}-{m:02}-{d:02} {:02}:{:02} UTC", secs / 3600, secs / 60 % 60)
 }
 
+/// Parse Unix seconds, `YYYY-MM-DD` or `YYYY-MM-DD HH:MM` (UTC).
+fn parse_time(s: &str) -> Res<u64> {
+    let bad = || format!("\"{s}\" is not a time; use e.g. \"2027-01-15 08:00\" (UTC)");
+    if let Ok(t) = s.parse() {
+        return Ok(t);
+    }
+    let (date, time) = s.split_once([' ', 'T']).unwrap_or((s, "00:00"));
+    let numbers = |s: &str, sep| {
+        s.split(sep).map(str::parse::<i64>).collect::<Result<Vec<_>, _>>().map_err(|_| bad())
+    };
+    let (&[y, m, d], &[hour, min]) = (&numbers(date, '-')?[..], &numbers(time, ':')?[..]) else {
+        return Err(bad());
+    };
+    if !(1970..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return Err(bad());
+    }
+    // Days from civil, the inverse of `fmt_time`.
+    let y = if m <= 2 { y - 1 } else { y };
+    let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    let t = u64::try_from(days * 86_400 + hour * 3600 + min * 60).map_err(|_| bad())?;
+    // Refuses dates like 31 February and times like 25:00.
+    let same = fmt_time(t) == format!("{date} {hour:02}:{min:02} UTC");
+    if same { Ok(t) } else { Err(bad()) }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::fmt_time;
+    use super::{fmt_time, parse_time};
+
+    #[test]
+    fn parses_dates() {
+        for t in [0, 951_782_400, 1_800_000_000, 4_107_542_340] {
+            let s = fmt_time(t);
+            assert_eq!(parse_time(s.strip_suffix(" UTC").unwrap()), Ok(t), "{s}");
+        }
+        assert_eq!(parse_time("2027-01-15T08:00"), Ok(1_800_000_000));
+        assert_eq!(parse_time("2027-01-15"), Ok(1_799_971_200));
+        assert_eq!(parse_time("1800000000"), Ok(1_800_000_000));
+        for bad in ["", "yesterday", "2027-02-31", "2027-13-01", "2027-01-15 25:00", "2027-1", "-5"]
+        {
+            assert!(parse_time(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn formats_dates() {

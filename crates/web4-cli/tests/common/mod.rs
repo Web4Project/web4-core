@@ -9,8 +9,16 @@ const BIN: &str = env!("CARGO_BIN_EXE_web4");
 
 /// Run `web4 --home HOME ARGS…`: success, stdout, stderr.
 pub fn web4(home: &Path, args: &[&str]) -> (bool, String, String) {
-    let out =
-        Command::new(BIN).arg("--home").arg(home).args(args).stdin(Stdio::null()).output().unwrap();
+    web4_at(None, home, args)
+}
+
+/// The same with a pretended time (only builds with `test-tools` obey it).
+pub fn web4_at(now: Option<u64>, home: &Path, args: &[&str]) -> (bool, String, String) {
+    let mut cmd = Command::new(BIN);
+    if let Some(t) = now {
+        cmd.env("WEB4_TEST_NOW", t.to_string());
+    }
+    let out = cmd.arg("--home").arg(home).args(args).stdin(Stdio::null()).output().unwrap();
     (
         out.status.success(),
         String::from_utf8_lossy(&out.stdout).into_owned(),

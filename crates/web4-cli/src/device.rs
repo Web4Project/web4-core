@@ -1,9 +1,9 @@
 //! `web4 device …`: link devices to one identity and renew their certificates
-//! (spec 3.7).
+//! (spec 3.7), and revoke them (spec 3.6).
 
 use crate::{
     K_DEVICE, K_ID, K_IDENTITY, K_NAME, Node, Res, certify, default_device_name, err, fmt_time,
-    hex, load, now, open_store,
+    hex, identity::key_log, load, not_primary, now, open_store, parse_time,
 };
 use clap::Subcommand;
 use std::io::{BufRead, Read, Write};
@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use web4_core::crypto::{DeviceKeypair, DevicePublicKey};
 use web4_core::identity::IdentityId;
 use web4_core::link::{LinkRequest, LinkResponse, fingerprint};
+use web4_core::revocation::Revocation;
 use web4_core::store::{DeviceInfo, Store};
 
 /// A new certificate for *another* device starts this long ago, so that it works
@@ -48,6 +49,18 @@ pub enum DeviceCommand {
         /// Name, fingerprint or key of another device (primary device only)
         device: Option<String>,
     },
+    /// Cut off a lost or stolen device for good (primary device only)
+    Revoke {
+        /// Name, fingerprint or key of the device
+        device: String,
+        /// Short explanation, visible to everyone
+        #[arg(long, default_value = "unspecified")]
+        reason: String,
+        /// Reject the device's posts from this time on: Unix seconds or
+        /// "YYYY-MM-DD HH:MM" in UTC [default: now]
+        #[arg(long, value_name = "TIME")]
+        from: Option<String>,
+    },
 }
 
 pub fn run(home: PathBuf, command: DeviceCommand) -> Res<()> {
@@ -57,6 +70,9 @@ pub fn run(home: PathBuf, command: DeviceCommand) -> Res<()> {
         DeviceCommand::LinkFinish { response } => link_finish(home, &response),
         DeviceCommand::List => list(&load(home)?),
         DeviceCommand::Renew { device } => renew(&load(home)?, device.as_deref()),
+        DeviceCommand::Revoke { device, reason, from } => {
+            revoke(&load(home)?, &device, &reason, from.as_deref())
+        }
     }
 }
 
@@ -199,10 +215,6 @@ fn link_finish(home: PathBuf, response: &str) -> Res<()> {
     Ok(())
 }
 
-fn not_primary() -> String {
-    "this device does not hold the identity keys; do this on the primary device".into()
-}
-
 fn devices(node: &Node) -> Res<Vec<DeviceInfo>> {
     node.store.devices(&node.id).map_err(err("database"))
 }
@@ -222,8 +234,10 @@ fn find_device(store: &Store, id: &IdentityId, which: &str) -> Res<DeviceInfo> {
     }
 }
 
-fn list(node: &Node) -> Res<()> {
+pub fn list(node: &Node) -> Res<()> {
     let t = now();
+    let log = key_log(node)?;
+    let current = log.current().map(|k| *k.id).ok();
     for d in devices(node)? {
         let status = match d.revoked_from {
             Some(r) => format!("REVOKED from {}", fmt_time(r)),
@@ -232,7 +246,12 @@ fn list(node: &Node) -> Res<()> {
         };
         let this =
             if d.device == *node.device.public().as_bytes() { "  (this device)" } else { "" };
-        println!("{}  {:<20} {status}{this}", fingerprint(&d.device), d.name);
+        let old = if d.revoked_from.is_none() && current.is_some_and(|k| k != d.key_event_id) {
+            ", signed by earlier identity keys"
+        } else {
+            ""
+        };
+        println!("{}  {:<20} {status}{old}{this}", fingerprint(&d.device), d.name);
     }
     Ok(())
 }
@@ -258,4 +277,28 @@ fn renew(node: &Node, which: Option<&str>) -> Res<()> {
             Ok(())
         }
     }
+}
+
+fn revoke(node: &Node, which: &str, reason: &str, from: Option<&str>) -> Res<()> {
+    let keys = node.identity_keys.as_ref().ok_or_else(not_primary)?;
+    let d = find_device(&node.store, &node.id, which)?;
+    if d.device == *node.device.public().as_bytes() {
+        return Err("this is the device you are using; it holds the identity keys, so revoking \
+                    it would not stop a thief"
+            .into());
+    }
+    let from = from.map_or_else(|| Ok(now()), parse_time)?;
+    if let Some(since) = d.revoked_from.filter(|since| *since <= from) {
+        return Err(format!("already revoked from {}", fmt_time(since)));
+    }
+    if reason.chars().any(char::is_control) {
+        return Err("the reason has control characters".into());
+    }
+    let key = DevicePublicKey::from_bytes(&d.device).map_err(err("device key"))?;
+    let revocation =
+        Revocation::create(keys, &key_log(node)?, &key, from, reason).map_err(err("revocation"))?;
+    node.store.insert_revocation(&revocation.encode()).map_err(err("store revocation"))?;
+    println!("revoked {} \"{}\" from {}", fingerprint(&d.device), d.name, fmt_time(from));
+    eprintln!("Other nodes learn this when they sync. It cannot be undone.");
+    Ok(())
 }
