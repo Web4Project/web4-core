@@ -271,6 +271,20 @@ impl Store {
         Ok(cache)
     }
 
+    /// Run `work` so that either all of its changes are stored or none are.
+    pub fn transaction<T>(&self, work: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+        self.db.execute_batch("BEGIN IMMEDIATE").map_err(sql_err)?;
+        let result = work().and_then(|v| {
+            self.db.execute_batch("COMMIT").map_err(sql_err)?;
+            Ok(v)
+        });
+        if result.is_err() {
+            let _ = self.db.execute_batch("ROLLBACK");
+            self.verified.borrow_mut().clear();
+        }
+        result
+    }
+
     // -- identities and certificates ---------------------------------------
 
     /// Store an inception record after verifying it.
@@ -1173,6 +1187,23 @@ mod tests {
         let e2 = post_at(&n, 2, Some(*e1.id()), "new certificate", late);
         s.insert_event(e2.wire()).unwrap();
         assert!(s.feed(10).unwrap().iter().all(|f| f.verified.is_ok()));
+    }
+
+    #[test]
+    fn transaction_is_all_or_nothing() {
+        let mut n = node();
+        let s = store_with(&n);
+        let r = rotate(&mut n).encode();
+        let failed: Result<(), Error> = s.transaction(|| {
+            s.insert_rotation(&r)?;
+            s.set_local("k", b"v")?;
+            Err(Error::Invalid("stop"))
+        });
+        assert_eq!(failed, Err(Error::Invalid("stop")));
+        assert_eq!(s.local("k").unwrap(), None);
+        assert_eq!(s.key_log(&n.inc.id()).unwrap().unwrap().events().count(), 1);
+        s.transaction(|| s.insert_rotation(&r)).unwrap();
+        assert_eq!(s.key_log(&n.inc.id()).unwrap().unwrap().events().count(), 2);
     }
 
     #[test]

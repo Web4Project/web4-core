@@ -81,6 +81,27 @@ primary and sync the two devices.
 `w4cert1…` strings are long (about 14,000 characters). Use `-` in place of the
 string to read it from a file or pipe: `web4 device link-finish - < answer.txt`.
 
+## Rotating keys and revoking devices
+
+On the primary device:
+
+```sh
+web4 identity status                          # keys, devices, warnings
+web4 device revoke phone --reason lost        # refuse the phone's posts from now on
+web4 identity rotate                          # replace the identity keys
+```
+
+`rotate` uses the keys in `next-identity.key` and then overwrites that file with new
+ones. Keep the file offline (`--next-key /media/usb/next-identity.key`): whoever
+has it can take over the identity. Other nodes learn of both changes by syncing.
+
+The milestone 2 demo runs all of this on one machine with a simulated clock:
+
+```sh
+cargo build -p web4-cli --features test-tools
+tools/m2-demo.sh
+```
+
 ## License
 
 [GNU Affero General Public License v3.0 or later](LICENSE) (`AGPL-3.0-or-later`).
