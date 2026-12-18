@@ -16,7 +16,8 @@
 //!
 //! Key rotations and device revocations matter even when no events are missing, so
 //! each side also sends every one it holds. They are rare and small (4 to 6 KB),
-//! and cheap for a peer that already has them.
+//! and cheap for a peer that already has them. Two devices of the *same* identity
+//! also exchange their newest certificates, which delivers renewals.
 //!
 //! Every received record is fully validated before it is stored. Invalid ones
 //! are counted and skipped; the rest of the sync carries on.
@@ -92,7 +93,7 @@ pub fn initiate(
     report.peer = Some(expect_hello(ch)?);
     let theirs = expect_heads(ch)?;
     receive(store, ch, &mut report)?;
-    send_missing(store, ch, &theirs, &mut report)?;
+    send_missing(store, me, ch, &theirs, &mut report)?;
     match ch.recv()? {
         Message::Done => Ok(report),
         _ => Err(SyncError::Protocol("expected final Done")),
@@ -109,7 +110,7 @@ pub fn respond(
     let theirs = expect_heads(ch)?;
     ch.send(&Message::Hello { version: PROTOCOL_VERSION, identity: *me })?;
     ch.send(&Message::Heads(store.heads()?))?;
-    send_missing(store, ch, &theirs, &mut report)?;
+    send_missing(store, me, ch, &theirs, &mut report)?;
     receive(store, ch, &mut report)?;
     ch.send(&Message::Done)?;
     Ok(report)
@@ -148,6 +149,7 @@ fn expect_heads(ch: &mut impl Channel) -> Result<PeerHeads, SyncError> {
 /// Send everything the peer lacks according to its heads, then `Done`.
 fn send_missing(
     store: &Store,
+    me: &IdentityId,
     ch: &mut impl Channel,
     theirs: &PeerHeads,
     report: &mut SyncReport,
@@ -205,6 +207,11 @@ fn send_missing(
     let mut certs = Vec::new();
     for (device, author, _) in &plan {
         certs.extend(store.cert_wires_for(author, device)?);
+    }
+    if report.peer == Some(*me) {
+        // Two devices of one identity: this is how a renewed certificate reaches
+        // the device it is for.
+        certs.extend(store.newest_cert_wires(me)?);
     }
     let records = |inceptions, key_events, certs, revocations| Message::Records {
         inceptions,
@@ -646,6 +653,17 @@ mod tests {
             assert_eq!((r.received, r.rejected), (1, 0));
             assert_eq!(texts(&newcomer), ["before"]);
         }
+    }
+
+    #[test]
+    fn renewed_certificate_reaches_a_device_of_the_same_identity() {
+        let mut primary = Node::new();
+        let phone = primary.twin();
+        primary.renew(T0 + DEFAULT_CERT_VALIDITY);
+        let wire = primary.cert.encode();
+        let (_, phone, _, r) = sync(primary, phone, None);
+        assert_eq!((r.received, r.rejected), (0, 0));
+        assert!(phone.store.newest_cert_wires(&phone.id).unwrap().contains(&wire));
     }
 
     #[test]

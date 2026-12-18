@@ -3,46 +3,12 @@
 //! (mDNS is skipped here so the test also passes where multicast is blocked;
 //! `web4-net` has its own discovery test.)
 
-use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-
-const BIN: &str = env!("CARGO_BIN_EXE_web4");
-
-fn web4(home: &Path, args: &[&str]) -> (bool, String, String) {
-    let out = Command::new(BIN).arg("--home").arg(home).args(args).output().unwrap();
-    (
-        out.status.success(),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
-}
-
-fn ok(home: &Path, args: &[&str]) -> String {
-    let (success, out, err) = web4(home, args);
-    assert!(success, "web4 {args:?} failed:\n{out}\n{err}");
-    out
-}
-
-/// The running server; its output pipe is kept open for as long as it runs.
-struct Server(Child, #[allow(dead_code)] BufReader<std::process::ChildStdout>);
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn temp_dir() -> PathBuf {
-    let d = std::env::temp_dir().join(format!("web4-cli-demo-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
+mod common;
+use common::{Server, ok, temp_dir, web4};
 
 #[test]
 fn milestone_1_demo() {
-    let dir = temp_dir();
+    let dir = temp_dir("demo");
     let (a, b) = (dir.join("a"), dir.join("b"));
 
     // 1-2. init + post on each node.
@@ -54,21 +20,8 @@ fn milestone_1_demo() {
     ok(&a, &["post", "hello from A"]);
     ok(&b, &["post", "hello from B"]);
 
-    // B serves; read its port from the first line of output.
-    let mut child = Command::new(BIN)
-        .arg("--home")
-        .arg(&b)
-        .args(["serve", "--port", "0", "--no-mdns"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut line = String::new();
-    let mut out = BufReader::new(child.stdout.take().unwrap());
-    out.read_line(&mut line).unwrap();
-    let server = Server(child, out);
-    let port = line.trim().rsplit(' ').next().unwrap().to_owned();
-    let peer = format!("127.0.0.1:{port}");
+    let server = Server::start(&b);
+    let peer = server.addr.clone();
 
     // 3. sync.
     let out = ok(&a, &["sync", "--peer", &peer]);

@@ -1,14 +1,17 @@
-//! `web4` — command-line program for the Web4 network (milestone 1).
+//! `web4` — command-line program for the Web4 network.
+
+mod device;
 
 use clap::{Parser, Subcommand};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use web4_core::crypto::{DeviceKeypair, HybridKeypair};
+use web4_core::crypto::{DeviceKeypair, DevicePublicKey, HybridKeypair};
 use web4_core::event::Event;
 use web4_core::identity::{DEFAULT_CERT_VALIDITY, DeviceCert, IdentityId, Inception};
 use web4_core::kind;
+use web4_core::link::fingerprint;
 use web4_core::store::{self, Store};
 use web4_net::{lan, sync};
 
@@ -34,6 +37,9 @@ enum Command {
     },
     /// Print this node's identity ID
     Id,
+    /// Link, list and renew the devices of this identity
+    #[command(subcommand)]
+    Device(device::DeviceCommand),
     /// Publish a text post
     Post {
         /// The text
@@ -101,7 +107,8 @@ fn err<E: std::fmt::Display>(ctx: &'static str) -> impl Fn(E) -> String {
 struct Node {
     store: Store,
     id: IdentityId,
-    identity_keys: HybridKeypair,
+    /// Only on the primary device. Without them nothing here can sign certificates.
+    identity_keys: Option<HybridKeypair>,
     device: DeviceKeypair,
     home: PathBuf,
 }
@@ -109,7 +116,6 @@ struct Node {
 const K_IDENTITY: &str = "identity_secret";
 const K_DEVICE: &str = "device_secret";
 const K_ID: &str = "identity_id";
-const K_CERT: &str = "cert_id";
 const K_NAME: &str = "device_name";
 
 fn open_store(home: &std::path::Path) -> Res<Store> {
@@ -119,10 +125,20 @@ fn open_store(home: &std::path::Path) -> Res<Store> {
 fn load(home: PathBuf) -> Res<Node> {
     let store = open_store(&home)?;
     let get = |k| store.local(k).map_err(err("database")).and_then(|v| v.ok_or_else(not_init));
+    if store.local(K_ID).map_err(err("database"))?.is_none()
+        && store.local(K_DEVICE).map_err(err("database"))?.is_some()
+    {
+        return Err("linking is not finished; run `web4 device link-finish` \
+                    with the primary device's answer"
+            .into());
+    }
     let id = IdentityId(get(K_ID)?.try_into().map_err(|_| "corrupt identity id")?);
-    let identity_keys = HybridKeypair::from_secret_bytes(
-        &get(K_IDENTITY)?.try_into().map_err(|_| "corrupt identity key")?,
-    );
+    let identity_keys = match store.local(K_IDENTITY).map_err(err("database"))? {
+        Some(k) => Some(HybridKeypair::from_secret_bytes(
+            &k.try_into().map_err(|_| "corrupt identity key")?,
+        )),
+        None => None,
+    };
     let device = DeviceKeypair::from_secret_bytes(
         &get(K_DEVICE)?.try_into().map_err(|_| "corrupt device key")?,
     );
@@ -144,6 +160,7 @@ fn run(cli: Cli) -> Res<()> {
             println!("{}", load(home)?.id);
             Ok(())
         }
+        Command::Device(command) => device::run(home, command),
         Command::Post { text } => post(&load(home)?, &text),
         Command::Feed { limit } => feed(&load(home)?, limit),
         Command::Peers { wait } => peers(wait),
@@ -158,6 +175,11 @@ fn init(home: PathBuf, name: Option<String>) -> Res<()> {
     let store = open_store(&home)?;
     if store.local(K_ID).map_err(err("database"))?.is_some() {
         return Err(format!("already initialised in {}", home.display()));
+    }
+    if store.local(K_DEVICE).map_err(err("database"))?.is_some() {
+        return Err("this device asked to be linked to an identity; \
+                    use another --home to create a separate one"
+            .into());
     }
     let name = name.unwrap_or_else(default_device_name);
     let identity_keys = HybridKeypair::generate().map_err(err("key generation"))?;
@@ -177,8 +199,8 @@ fn init(home: PathBuf, name: Option<String>) -> Res<()> {
     store.set_local(K_DEVICE, &device.secret_bytes()[..]).map_err(err("database"))?;
     store.set_local(K_NAME, name.as_bytes()).map_err(err("database"))?;
     store.set_local(K_ID, &id.0).map_err(err("database"))?;
-    let node = Node { store, id, identity_keys, device, home };
-    let cert = issue_cert(&node)?;
+    let node = Node { store, id, identity_keys: Some(identity_keys), device, home };
+    let cert = renew_own(&node)?;
 
     println!("{id}");
     eprintln!(
@@ -210,46 +232,68 @@ fn write_secret(path: &std::path::Path, data: &[u8]) -> Res<()> {
     f.write_all(data).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Issue (or renew) this device's certificate and remember it.
-fn issue_cert(node: &Node) -> Res<DeviceCert> {
-    let name = node.store.local(K_NAME).map_err(err("database"))?.unwrap_or_default();
-    let name = String::from_utf8_lossy(&name);
+/// Sign and store a certificate for one of our identity's devices.
+fn certify(node: &Node, device: &DevicePublicKey, name: &str, valid_from: u64) -> Res<DeviceCert> {
+    let keys = node
+        .identity_keys
+        .as_ref()
+        .ok_or("this device does not hold the identity keys and cannot sign certificates")?;
+    let revoked = node.store.revoked_from(&node.id, device.as_bytes()).map_err(err("database"))?;
+    if revoked.is_some() {
+        return Err("this device was revoked; revocations are permanent".into());
+    }
     let log = node
         .store
         .key_log(&node.id)
         .map_err(err("database"))?
         .ok_or("identity record missing from the database")?;
-    let cert = DeviceCert::issue(
-        &node.identity_keys,
-        &log,
-        node.device.public(),
-        &name,
-        now(),
-        DEFAULT_CERT_VALIDITY,
-    )
-    .map_err(err("certificate"))?;
+    let cert = DeviceCert::issue(keys, &log, device, name, valid_from, DEFAULT_CERT_VALIDITY)
+        .map_err(err("certificate"))?;
     node.store.insert_cert(&cert.encode()).map_err(err("store certificate"))?;
-    node.store.set_local(K_CERT, &cert.id()).map_err(err("database"))?;
     Ok(cert)
 }
 
-/// The current certificate, renewed automatically when it is about to expire.
-fn current_cert(node: &Node) -> Res<DeviceCert> {
-    let id = node.store.local(K_CERT).map_err(err("database"))?.ok_or_else(not_init)?;
-    let id: [u8; 32] = id.try_into().map_err(|_| "corrupt certificate id")?;
-    let cert = node.store.cert(&id).map_err(err("database"))?.ok_or("certificate missing")?;
+/// Issue a new certificate for this device.
+fn renew_own(node: &Node) -> Res<DeviceCert> {
+    let name = node.store.local(K_NAME).map_err(err("database"))?.unwrap_or_default();
+    certify(node, node.device.public(), &String::from_utf8_lossy(&name), now())
+}
+
+/// Make sure a certificate covers this moment. The primary device renews its own
+/// when less than a day is left; a linked device has to ask for a new one.
+fn ensure_certified(node: &Node) -> Res<()> {
     let t = now();
-    if t < cert.valid_from || t.saturating_add(24 * 3600) >= cert.valid_until {
-        eprintln!("Renewing device certificate.");
-        return issue_cert(node);
+    let device = node.device.public().as_bytes();
+    if let Some(from) = node.store.revoked_from(&node.id, device).map_err(err("database"))?
+        && t >= from
+    {
+        return Err(format!("this device was revoked from {}", fmt_time(from)));
     }
-    Ok(cert)
+    let until = node
+        .store
+        .certs_covering(&node.id, device, t)
+        .map_err(err("database"))?
+        .iter()
+        .map(|c| c.valid_until)
+        .max();
+    let expiring = until.is_none_or(|u| t.saturating_add(24 * 3600) >= u);
+    if expiring && node.identity_keys.is_some() {
+        eprintln!("Renewing device certificate.");
+        renew_own(node)?;
+    } else if let (true, Some(u)) = (expiring, until) {
+        eprintln!("This device's certificate expires {}; run `web4 device renew`.", fmt_time(u));
+    } else if until.is_none() {
+        return Err("this device has no certificate valid right now; run `web4 device renew` \
+                    and approve it on the primary device"
+            .into());
+    }
+    Ok(())
 }
 
 fn post(node: &Node, text: &str) -> Res<()> {
     // Make sure a certificate covers this moment (renews it when needed). The
     // chain belongs to the device key, so renewal continues the same chain.
-    current_cert(node)?;
+    ensure_certified(node)?;
     let device = *node.device.public().as_bytes();
     let head = node.store.chain_head(&device).map_err(err("database"))?;
     let ev = Event {
@@ -300,13 +344,15 @@ fn peers(wait: u64) -> Res<()> {
 }
 
 fn sync_cmd(node: &Node, peer: Option<SocketAddr>, wait: u64) -> Res<()> {
+    let me = fingerprint(node.device.public().as_bytes());
     let targets: Vec<(String, Vec<SocketAddr>)> = match peer {
         Some(addr) => vec![(addr.to_string(), vec![addr])],
         None => {
             let found = lan::discover(Duration::from_secs(wait), 0).map_err(err("mDNS"))?;
             found
                 .into_iter()
-                .filter(|p| p.identity != Some(node.id))
+                // Skip our own `web4 serve`, but not our identity's other devices.
+                .filter(|p| p.identity != Some(node.id) || p.device.as_ref() != Some(&me))
                 .map(|p| (p.identity.map_or_else(|| "peer".into(), |i| i.short()), p.addrs))
                 .collect()
         }
@@ -351,7 +397,8 @@ fn serve(node: &Node, port: u16, no_mdns: bool) -> Res<()> {
     let _advert = if no_mdns {
         None
     } else {
-        match lan::Advertiser::start(&node.id, port) {
+        match lan::Advertiser::start(&node.id, &fingerprint(node.device.public().as_bytes()), port)
+        {
             Ok(a) => Some(a),
             Err(e) => {
                 eprintln!("mDNS advertising failed ({e}); peers must use --peer");

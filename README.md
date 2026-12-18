@@ -62,6 +62,25 @@ then shows it as `REJECTED`. Release builds don't include it.
 Several nodes can run on one machine with `--home DIR` (or `WEB4_HOME`).
 `cargo test` runs the whole demo with two nodes on loopback.
 
+## Several devices, one identity
+
+The device that ran `web4 init` is the **primary**: it holds the identity keys and
+signs a certificate for every other device. Nothing here needs a network.
+
+```sh
+web4 device link-request --name phone   # new device: prints w4link1…
+web4 device approve w4link1…            # primary: compare fingerprints; prints w4cert1…
+web4 device link-finish w4cert1…        # new device: ready to post
+web4 device list
+```
+
+Certificates last 14 days. On a linked device, `web4 device renew` prints a new
+request to approve in the same way. Or run `web4 device renew phone` on the
+primary and sync the two devices.
+
+`w4cert1…` strings are long (about 14,000 characters). Use `-` in place of the
+string to read it from a file or pipe: `web4 device link-finish - < answer.txt`.
+
 ## License
 
 [GNU Affero General Public License v3.0 or later](LICENSE) (`AGPL-3.0-or-later`).
