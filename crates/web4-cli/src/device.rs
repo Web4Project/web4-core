@@ -5,18 +5,21 @@ use crate::{
     K_DEVICE, K_ID, K_IDENTITY, K_NAME, Node, Res, certify, default_device_name, err, fmt_time,
     hex, identity::key_log, load, not_primary, now, open_store, parse_time,
 };
-use clap::Subcommand;
+use clap::{Subcommand, ValueEnum};
 use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
 use web4_core::crypto::{DeviceKeypair, DevicePublicKey};
 use web4_core::identity::IdentityId;
 use web4_core::link::{LinkRequest, LinkResponse, fingerprint};
+use web4_core::renew::CLOCK_SLACK;
 use web4_core::revocation::Revocation;
 use web4_core::store::{DeviceInfo, Store};
 
-/// A new certificate for *another* device starts this long ago, so that it works
-/// right away even if that device's clock is somewhat behind.
-const CLOCK_SLACK: u64 = 3600;
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Switch {
+    On,
+    Off,
+}
 
 #[derive(Subcommand)]
 pub enum DeviceCommand {
@@ -41,7 +44,15 @@ pub enum DeviceCommand {
     },
     /// List this identity's devices
     List,
-    /// Renew a device certificate
+    /// Let a device renew its certificate by itself when it syncs with this one, or
+    /// not (primary device only; on for every device approved here)
+    AutoRenew {
+        /// Name, fingerprint or key of the device
+        device: String,
+        /// Switch it on or off
+        state: Switch,
+    },
+    /// Renew a device certificate by hand
     ///
     /// On the primary device: renews it, or the DEVICE named. On a linked device:
     /// prints a renewal request to approve on the primary device.
@@ -69,6 +80,7 @@ pub fn run(home: PathBuf, command: DeviceCommand) -> Res<()> {
         DeviceCommand::Approve { request, yes } => approve(&load(home)?, &request, yes),
         DeviceCommand::LinkFinish { response } => link_finish(home, &response),
         DeviceCommand::List => list(&load(home)?),
+        DeviceCommand::AutoRenew { device, state } => auto_renew(&load(home)?, &device, state),
         DeviceCommand::Renew { device } => renew(&load(home)?, device.as_deref()),
         DeviceCommand::Revoke { device, reason, from } => {
             revoke(&load(home)?, &device, &reason, from.as_deref())
@@ -141,6 +153,7 @@ fn confirm(question: &str) -> Res<bool> {
 /// Certify another device and print the answer for it.
 fn answer(node: &Node, device: &DevicePublicKey, name: &str) -> Res<()> {
     let cert = certify(node, device, name, now().saturating_sub(CLOCK_SLACK))?;
+    node.store.approve_device(device.as_bytes()).map_err(err("database"))?;
     let response = LinkResponse {
         cert,
         inception: node
@@ -251,7 +264,38 @@ pub fn list(node: &Node) -> Res<()> {
         } else {
             ""
         };
-        println!("{}  {:<20} {status}{old}{this}", fingerprint(&d.device), d.name);
+        let mut auto = String::new();
+        if node.identity_keys.is_some() && this.is_empty() && d.revoked_from.is_none() {
+            auto += match d.auto_renew {
+                Some(true) => ", auto-renew on",
+                Some(false) => ", auto-renew off",
+                None => ", auto-renew off (not approved on this device)",
+            };
+            if let Some(t) = d.last_auto_renewal {
+                auto += &format!(", last auto-renewed {}", fmt_time(t));
+            }
+        }
+        println!("{}  {:<20} {status}{old}{auto}{this}", fingerprint(&d.device), d.name);
+    }
+    Ok(())
+}
+
+fn auto_renew(node: &Node, which: &str, state: Switch) -> Res<()> {
+    if node.identity_keys.is_none() {
+        return Err(not_primary());
+    }
+    let d = find_device(&node.store, &node.id, which)?;
+    if d.device == *node.device.public().as_bytes() {
+        return Err("this device holds the identity keys and always renews itself".into());
+    }
+    if d.revoked_from.is_some() {
+        return Err("this device was revoked; revocations are permanent".into());
+    }
+    let on = state == Switch::On;
+    node.store.set_auto_renew(&d.device, on).map_err(err("database"))?;
+    println!("auto-renew {} for \"{}\"", if on { "on" } else { "off" }, d.name);
+    if !on {
+        eprintln!("To cut the device off right away: web4 device revoke {which}");
     }
     Ok(())
 }
@@ -295,8 +339,8 @@ fn revoke(node: &Node, which: &str, reason: &str, from: Option<&str>) -> Res<()>
         return Err("the reason has control characters".into());
     }
     let key = DevicePublicKey::from_bytes(&d.device).map_err(err("device key"))?;
-    let revocation =
-        Revocation::create(keys, &key_log(node)?, &key, from, reason).map_err(err("revocation"))?;
+    let revocation = Revocation::create(keys, &key_log(node)?, now(), &key, from, reason)
+        .map_err(err("revocation"))?;
     node.store.insert_revocation(&revocation.encode()).map_err(err("store revocation"))?;
     println!("revoked {} \"{}\" from {}", fingerprint(&d.device), d.name, fmt_time(from));
     eprintln!("Other nodes learn this when they sync. It cannot be undone.");

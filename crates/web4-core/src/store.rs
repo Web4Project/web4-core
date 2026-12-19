@@ -8,6 +8,7 @@
 use crate::event::{self, SignedEvent};
 use crate::identity::{DeviceCert, IdentityId, Inception};
 use crate::keylog::{KeyLog, Rotation};
+use crate::renew::RENEW_BEFORE;
 use crate::revocation::Revocation;
 use crate::{Error, kind};
 use rusqlite::config::DbConfig;
@@ -18,9 +19,10 @@ use std::sync::Arc;
 
 /// Database layout version (`PRAGMA user_version`).
 ///
-/// Versions 2 (key events) and 3 (revocations) only add tables, so older
-/// databases are upgraded in place.
-const SCHEMA_VERSION: i64 = 3;
+/// Version 1 (milestone 1) databases are upgraded in place. Versions 2 and 3 were
+/// never released; their key event and revocation records have an older format, so
+/// they are only upgraded if they hold none.
+const SCHEMA_VERSION: i64 = 4;
 use std::path::{Path, PathBuf};
 use web4_crypto::Hash;
 
@@ -42,7 +44,8 @@ CREATE TABLE IF NOT EXISTS certs (
     device      BLOB NOT NULL,
     valid_from  INTEGER NOT NULL,
     valid_until INTEGER NOT NULL,
-    wire        BLOB NOT NULL
+    wire        BLOB NOT NULL,
+    superseded  INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS certs_by_device ON certs (identity, device, valid_from);
 CREATE TABLE IF NOT EXISTS revocations (
@@ -50,10 +53,16 @@ CREATE TABLE IF NOT EXISTS revocations (
     identity     BLOB NOT NULL,
     device       BLOB NOT NULL,
     revoked_from INTEGER NOT NULL,
-    wire         BLOB NOT NULL
+    wire         BLOB NOT NULL,
+    superseded   INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS revocations_by_device
     ON revocations (identity, device, revoked_from);
+CREATE TABLE IF NOT EXISTS approved_devices (
+    device     BLOB PRIMARY KEY,
+    auto_renew INTEGER NOT NULL DEFAULT 1,
+    renewed_at INTEGER
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS events (
     id         BLOB PRIMARY KEY,
     author     BLOB NOT NULL,
@@ -115,6 +124,11 @@ pub struct DeviceInfo {
     pub valid_until: u64,
     /// Set if the device was revoked: its events from this time on are rejected.
     pub revoked_from: Option<u64>,
+    /// May it renew its certificate during a sync? `None` if it was not approved
+    /// on this device (always so on a linked device).
+    pub auto_renew: Option<bool>,
+    /// When it last did so (Unix seconds).
+    pub last_auto_renewal: Option<u64>,
 }
 
 /// The local database.
@@ -242,16 +256,61 @@ impl Store {
             ))
             .map_err(sql_err)?;
         } else if (1..SCHEMA_VERSION).contains(&version) {
-            db.execute_batch(&format!(
-                "BEGIN IMMEDIATE; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-            ))
-            .map_err(sql_err)?;
+            db.execute_batch("BEGIN IMMEDIATE").map_err(sql_err)?;
+            if let Err(e) = Self::upgrade(&db) {
+                let _ = db.execute_batch("ROLLBACK");
+                return Err(e);
+            }
+            db.execute_batch("COMMIT").map_err(sql_err)?;
         } else if version != SCHEMA_VERSION {
             return Err(Error::Storage(format!(
                 "database format {version} is not supported (expected {SCHEMA_VERSION})"
             )));
         }
         Ok(Self { db, verified: RefCell::default() })
+    }
+
+    /// Bring an older database to the current layout, inside a transaction.
+    fn upgrade(db: &Connection) -> Result<(), Error> {
+        // Read again: another process may have upgraded it in the meantime.
+        let version: i64 =
+            db.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(sql_err)?;
+        if version >= SCHEMA_VERSION {
+            return Ok(());
+        }
+        for (table, since) in [("key_events", 2), ("revocations", 3)] {
+            if version < since {
+                continue;
+            }
+            let used: bool = db
+                .query_row(&format!("SELECT EXISTS (SELECT 1 FROM {table})"), [], |r| r.get(0))
+                .map_err(sql_err)?;
+            if used {
+                return Err(Error::Storage(
+                    "database has key rotations or revocations in a pre-release format; \
+                     move it away and start again"
+                        .into(),
+                ));
+            }
+            db.execute_batch(&format!("DROP TABLE {table}")).map_err(sql_err)?;
+        }
+        db.execute_batch(&format!(
+            "ALTER TABLE certs ADD COLUMN superseded INTEGER NOT NULL DEFAULT 0;
+             {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION};"
+        ))
+        .map_err(sql_err)
+    }
+
+    /// Run `work` inside a savepoint, so its writes happen together or not at all.
+    /// Unlike [`Self::transaction`] this can be nested.
+    fn savepoint(&self, work: impl FnOnce() -> Result<(), Error>) -> Result<(), Error> {
+        self.db.execute_batch("SAVEPOINT atomic").map_err(sql_err)?;
+        let result = work();
+        if result.is_err() {
+            let _ = self.db.execute_batch("ROLLBACK TO atomic");
+        }
+        self.db.execute_batch("RELEASE atomic").map_err(sql_err)?;
+        result
     }
 
     /// The verification cache, emptied first if another process changed the
@@ -331,24 +390,66 @@ impl Store {
             return Ok(Inserted::Duplicate);
         }
         let identity = *rotation.identity();
-        let (id, seq) = (*rotation.id(), rotation.seq());
+        let (id, seq, prev) = (*rotation.id(), rotation.seq(), *rotation.prev());
         let mut log = self.key_log(&identity)?.ok_or(Error::Missing("identity of key event"))?;
         log.add(rotation)?;
-        let n = self
-            .db
-            .prepare_cached(
-                "INSERT OR IGNORE INTO key_events (id, identity, seq, wire) VALUES (?1, ?2, ?3, ?4)",
-            )
-            .map_err(sql_err)?
-            .execute(params![&id[..], &identity.0[..], to_i64(seq)?, wire])
-            .map_err(sql_err)?;
+        self.savepoint(|| {
+            self.db
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO key_events (id, identity, seq, wire)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )
+                .map_err(sql_err)?
+                .execute(params![&id[..], &identity.0[..], to_i64(seq)?, wire])
+                .map_err(sql_err)?;
+            self.mark_superseded(&log, &prev)
+        })?;
         // What was verified against the old log may no longer hold.
         self.verified.borrow_mut().clear();
         let fork = log.events().filter(|e| e.seq == seq).count() > 1;
-        Ok(match (n, fork) {
-            (0, _) => Inserted::Duplicate,
-            (_, true) => Inserted::Fork,
-            (_, false) => Inserted::New,
+        Ok(if fork { Inserted::Fork } else { Inserted::New })
+    }
+
+    /// `key_event` has (another) rotation after it: mark the certificates and
+    /// revocations signed with its keys too late to count. They are kept, because
+    /// a fork can move the time they are compared with (see
+    /// [`KeyLog::replaced_at`]).
+    fn mark_superseded(&self, log: &KeyLog, key_event: &Hash) -> Result<(), Error> {
+        /// From a record's wire form: is it void? `None` if other keys signed it.
+        type Judge<'a> = dyn Fn(&[u8]) -> Result<Option<bool>, Error> + 'a;
+        let late = |signed_by: &Hash, time| {
+            (signed_by == key_event).then(|| log.check_not_superseded(key_event, time).is_err())
+        };
+        let mark = |table, judge: &Judge| {
+            let mut st = self
+                .db
+                .prepare_cached(&format!("SELECT id, wire FROM {table} WHERE identity = ?1"))
+                .map_err(sql_err)?;
+            let rows = st
+                .query_map([&log.id().0[..]], |r| {
+                    Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+                })
+                .map_err(sql_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(sql_err)?;
+            let mut update = self
+                .db
+                .prepare_cached(&format!("UPDATE {table} SET superseded = ?2 WHERE id = ?1"))
+                .map_err(sql_err)?;
+            for (id, wire) in rows {
+                if let Some(late) = judge(&wire)? {
+                    update.execute(params![id, late]).map_err(sql_err)?;
+                }
+            }
+            Ok(())
+        };
+        mark("certs", &|w| {
+            let c = DeviceCert::decode(w)?;
+            Ok(late(&c.key_event_id, c.valid_from))
+        })?;
+        mark("revocations", &|w| {
+            let r = Revocation::decode(w)?;
+            Ok(late(&r.key_event_id, r.created_at))
         })
     }
 
@@ -419,11 +520,13 @@ impl Store {
         Ok(Inserted::New)
     }
 
-    /// Raw revocation records published by `identity`.
+    /// Raw revocation records published by `identity` that count.
     pub fn revocation_wires(&self, identity: &IdentityId) -> Result<Vec<Vec<u8>>, Error> {
         let mut st = self
             .db
-            .prepare_cached("SELECT wire FROM revocations WHERE identity = ?1 ORDER BY id")
+            .prepare_cached(
+                "SELECT wire FROM revocations WHERE identity = ?1 AND superseded = 0 ORDER BY id",
+            )
             .map_err(sql_err)?;
         let rows = st.query_map([&identity.0[..]], |r| r.get(0)).map_err(sql_err)?;
         rows.collect::<Result<_, _>>().map_err(sql_err)
@@ -439,7 +542,8 @@ impl Store {
         let t: Option<i64> = self
             .db
             .prepare_cached(
-                "SELECT MIN(revoked_from) FROM revocations WHERE identity = ?1 AND device = ?2",
+                "SELECT MIN(revoked_from) FROM revocations
+                 WHERE identity = ?1 AND device = ?2 AND superseded = 0",
             )
             .map_err(sql_err)?
             .query_row(params![&identity.0[..], &device[..]], |r| r.get(0))
@@ -499,7 +603,8 @@ impl Store {
     }
 
     /// Raw certificates from `author` for `device`, oldest first. Certificates that
-    /// start after the device was revoked are left out: nobody accepts them.
+    /// start after the device was revoked, or that were signed with replaced keys,
+    /// are left out: nobody accepts them.
     pub fn cert_wires_for(
         &self,
         author: &IdentityId,
@@ -508,9 +613,10 @@ impl Store {
         let mut st = self
             .db
             .prepare_cached(
-                "SELECT wire FROM certs c WHERE identity = ?1 AND device = ?2
+                "SELECT wire FROM certs c WHERE identity = ?1 AND device = ?2 AND superseded = 0
                    AND NOT EXISTS (SELECT 1 FROM revocations r WHERE r.identity = c.identity
-                                   AND r.device = c.device AND r.revoked_from <= c.valid_from)
+                                   AND r.device = c.device AND r.revoked_from <= c.valid_from
+                                   AND r.superseded = 0)
                  ORDER BY valid_from, id",
             )
             .map_err(sql_err)?;
@@ -525,9 +631,9 @@ impl Store {
         let mut st = self
             .db
             .prepare_cached(
-                "SELECT wire FROM certs c WHERE identity = ?1 AND valid_until =
+                "SELECT wire FROM certs c WHERE identity = ?1 AND superseded = 0 AND valid_until =
                    (SELECT MAX(valid_until) FROM certs n
-                    WHERE n.identity = c.identity AND n.device = c.device)
+                    WHERE n.identity = c.identity AND n.device = c.device AND n.superseded = 0)
                  ORDER BY device, id",
             )
             .map_err(sql_err)?;
@@ -552,35 +658,138 @@ impl Store {
                 }
                 devices.pop();
             }
+            let (auto_renew, last_auto_renewal) = self.approval(&device)?.unzip();
             devices.push(DeviceInfo {
                 device,
                 name: cert.name,
                 key_event_id: cert.key_event_id,
                 valid_until: cert.valid_until,
                 revoked_from: self.revoked_from(identity, &device)?,
+                auto_renew,
+                last_auto_renewal: last_auto_renewal.flatten(),
             });
         }
         devices.sort_by(|a, b| (&a.name, a.device).cmp(&(&b.name, b.device)));
         Ok(devices)
     }
 
-    /// Stored certificates from `author` for `device` whose window contains `t`.
+    /// Was `device` approved here? If so: may it renew its certificate during a
+    /// sync, and when did it last do that?
+    fn approval(&self, device: &[u8; 32]) -> Result<Option<(bool, Option<u64>)>, Error> {
+        let row: Option<(bool, Option<i64>)> = self
+            .db
+            .prepare_cached("SELECT auto_renew, renewed_at FROM approved_devices WHERE device = ?1")
+            .map_err(sql_err)?
+            .query_row([&device[..]], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .map_err(sql_err)?;
+        row.map(|(on, at)| Ok((on, at.map(from_i64).transpose()?))).transpose()
+    }
+
+    /// The owner approved `device` on this (primary) device. From now on it may
+    /// renew its certificate by itself, unless that was switched off before.
+    pub fn approve_device(&self, device: &[u8; 32]) -> Result<(), Error> {
+        self.db
+            .prepare_cached("INSERT OR IGNORE INTO approved_devices (device) VALUES (?1)")
+            .map_err(sql_err)?
+            .execute([&device[..]])
+            .map_err(sql_err)?;
+        Ok(())
+    }
+
+    /// The owner switches automatic renewal of `device` on or off.
+    pub fn set_auto_renew(&self, device: &[u8; 32], on: bool) -> Result<(), Error> {
+        self.db
+            .prepare_cached(
+                "INSERT INTO approved_devices (device, auto_renew) VALUES (?1, ?2)
+                 ON CONFLICT (device) DO UPDATE SET auto_renew = ?2",
+            )
+            .map_err(sql_err)?
+            .execute(params![&device[..], on])
+            .map_err(sql_err)?;
+        Ok(())
+    }
+
+    /// Remember that `device` renewed its certificate by itself.
+    pub(crate) fn note_auto_renewal(&self, device: &[u8; 32], at: u64) -> Result<(), Error> {
+        self.db
+            .prepare_cached("UPDATE approved_devices SET renewed_at = ?2 WHERE device = ?1")
+            .map_err(sql_err)?
+            .execute(params![&device[..], to_i64(at)?])
+            .map_err(sql_err)?;
+        Ok(())
+    }
+
+    /// A certificate for `device` that does not need renewing at time `now`: signed
+    /// with the identity's current keys and good for at least another
+    /// [`RENEW_BEFORE`] seconds.
+    pub fn fresh_cert(
+        &self,
+        identity: &IdentityId,
+        device: &[u8; 32],
+        now: u64,
+    ) -> Result<Option<DeviceCert>, Error> {
+        let Some(log) = self.key_log(identity)? else { return Ok(None) };
+        let current = *log.current()?.id;
+        let certs = self.certs_covering(identity, device, now)?;
+        Ok(certs
+            .into_iter()
+            .filter(|c| c.key_event_id == current && c.valid_until - now >= RENEW_BEFORE)
+            .max_by_key(|c| c.valid_until))
+    }
+
+    /// Should `device` ask for a new certificate at time `now`? Not if its
+    /// certificate is fresh, and not if asking is pointless: it has expired, the
+    /// device was revoked, or the identity is compromised.
+    pub fn needs_renewal(
+        &self,
+        identity: &IdentityId,
+        device: &[u8; 32],
+        now: u64,
+    ) -> Result<bool, Error> {
+        if self.certs_covering(identity, device, now)?.is_empty()
+            || self.revoked_from(identity, device)?.is_some()
+        {
+            return Ok(false);
+        }
+        match self.fresh_cert(identity, device, now) {
+            Ok(fresh) => Ok(fresh.is_none()),
+            Err(Error::Compromised) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Certificates from `author` for `device` whose window contains `t`, without
+    /// those signed with replaced keys.
     pub fn certs_covering(
         &self,
         author: &IdentityId,
         device: &[u8; 32],
         t: u64,
     ) -> Result<Vec<DeviceCert>, Error> {
+        self.all_certs_covering(author, device, t, false)
+    }
+
+    fn all_certs_covering(
+        &self,
+        author: &IdentityId,
+        device: &[u8; 32],
+        t: u64,
+        superseded: bool,
+    ) -> Result<Vec<DeviceCert>, Error> {
         let t = to_i64(t)?;
         let mut st = self
             .db
             .prepare_cached(
                 "SELECT wire FROM certs WHERE identity = ?1 AND device = ?2
-                   AND valid_from <= ?3 AND valid_until > ?3 ORDER BY valid_from DESC, id",
+                   AND valid_from <= ?3 AND valid_until > ?3 AND superseded <= ?4
+                 ORDER BY valid_from DESC, id",
             )
             .map_err(sql_err)?;
         let rows = st
-            .query_map(params![&author.0[..], &device[..], t], |r| r.get::<_, Vec<u8>>(0))
+            .query_map(params![&author.0[..], &device[..], t, superseded], |r| {
+                r.get::<_, Vec<u8>>(0)
+            })
             .map_err(sql_err)?;
         rows.map(|w| DeviceCert::decode(&w.map_err(sql_err)?)).collect()
     }
@@ -604,7 +813,8 @@ impl Store {
             cache.certs.clear();
         }
         let cache = &mut cache.certs;
-        let certs = self.certs_covering(&e.author, &e.device, e.created_at)?;
+        // Superseded ones too: `verify` refuses them and says why.
+        let certs = self.all_certs_covering(&e.author, &e.device, e.created_at, true)?;
         let verify = |cert: &DeviceCert| {
             cert.verify(&log)?;
             Ok(log.get(&cert.key_event_id).is_none_or(|k| log.contested(&k)))
@@ -650,10 +860,8 @@ impl Store {
             .query_row(params![&e.device[..], to_i64(e.seq)?], |r| r.get(0))
             .map_err(sql_err)?;
 
-        // A savepoint makes the two writes atomic, and nests inside the batch
-        // transaction of `insert_events`.
-        self.db.execute_batch("SAVEPOINT insert_event").map_err(sql_err)?;
-        let written = (|| -> Result<(), Error> {
+        // Nests inside the batch transaction of `insert_events`.
+        self.savepoint(|| {
             self.db
                 .prepare_cached(
                     "INSERT INTO events (id, author, device, seq, kind, created_at, wire)
@@ -678,14 +886,7 @@ impl Store {
                     .map_err(sql_err)?;
             }
             Ok(())
-        })();
-        match written {
-            Ok(()) => self.db.execute_batch("RELEASE insert_event").map_err(sql_err)?,
-            Err(err) => {
-                let _ = self.db.execute_batch("ROLLBACK TO insert_event; RELEASE insert_event");
-                return Err(err);
-            }
-        }
+        })?;
         Ok(if fork { Inserted::Fork } else { Inserted::New })
     }
 
@@ -779,21 +980,57 @@ impl Store {
     }
 
     /// Like [`Self::events_from`], without events from after the device was
-    /// revoked. Those are only kept here as evidence; peers would refuse them.
+    /// revoked, or whose only certificates were signed with replaced keys. Those
+    /// are only kept here as evidence; peers would refuse them.
     pub fn relayable_events_from(
         &self,
         device: &Hash,
         from: u64,
     ) -> Result<Vec<(u64, Hash, Vec<u8>)>, Error> {
         let mut events = self.events_from(device, from)?;
-        if let Some(author) = self.chain_author(device)?
-            && let Some(t) = self.revoked_from(&author, device)?
-        {
+        let Some(author) = self.chain_author(device)? else { return Ok(events) };
+        let revoked = self.revoked_from(&author, device)?;
+        let windows = self.windows_if_superseded(&author, device)?;
+        if revoked.is_some() || windows.is_some() {
             events.retain(|(_, _, w)| {
-                SignedEvent::decode(w).is_ok_and(|ev| ev.event().created_at < t)
+                let Ok(ev) = SignedEvent::decode(w) else { return false };
+                let t = ev.event().created_at;
+                revoked.is_none_or(|r| t < r)
+                    && windows.as_ref().is_none_or(|w| w.iter().any(|w| w.contains(&t)))
             });
         }
         Ok(events)
+    }
+
+    /// If any certificate of `device` was signed with replaced keys: the validity
+    /// windows of those that count. `None` in the normal case.
+    fn windows_if_superseded(
+        &self,
+        identity: &IdentityId,
+        device: &[u8; 32],
+    ) -> Result<Option<Vec<std::ops::Range<u64>>>, Error> {
+        let mut st = self
+            .db
+            .prepare_cached(
+                "SELECT valid_from, valid_until, superseded FROM certs
+                 WHERE identity = ?1 AND device = ?2",
+            )
+            .map_err(sql_err)?;
+        let rows = st
+            .query_map(params![&identity.0[..], &device[..]], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, bool>(2)?))
+            })
+            .map_err(sql_err)?;
+        let (mut windows, mut any) = (Vec::new(), false);
+        for row in rows {
+            let (from, until, superseded) = row.map_err(sql_err)?;
+            if superseded {
+                any = true;
+            } else {
+                windows.push(from_i64(from)?..from_i64(until)?);
+            }
+        }
+        Ok(any.then_some(windows))
     }
 
     /// Wire bytes of `device`'s events with `seq` > `after` (all of them for
@@ -837,7 +1074,8 @@ impl Store {
                  WHERE e.kind = ?1
                    AND (SELECT COUNT(*) FROM events f WHERE f.device = e.device AND f.seq = e.seq) = 1
                    AND NOT EXISTS (SELECT 1 FROM revocations r WHERE r.identity = e.author
-                                   AND r.device = e.device AND r.revoked_from <= e.created_at)
+                                   AND r.device = e.device AND r.revoked_from <= e.created_at
+                                   AND r.superseded = 0)
                  ORDER BY e.created_at DESC, e.id LIMIT ?2",
             )
             .map_err(sql_err)?;
@@ -1151,8 +1389,12 @@ mod tests {
 
     /// Rotate `n` to its committed next keys; returns the record.
     fn rotate(n: &mut Node) -> Rotation {
+        rotate_at(n, T0 + 1)
+    }
+
+    fn rotate_at(n: &mut Node, at: u64) -> Rotation {
         let next = HybridKeypair::generate().unwrap();
-        let r = Rotation::create(&n.log, &n.next, next.public()).unwrap();
+        let r = Rotation::create(&n.log, &n.next, next.public(), at).unwrap();
         n.log.add(r.clone()).unwrap();
         n.keys = std::mem::replace(&mut n.next, next);
         r
@@ -1223,7 +1465,7 @@ mod tests {
         let mine = rotate(&mut n).encode();
         // A thief who holds the same next keys rotates to keys of their own.
         let thief_next = HybridKeypair::generate().unwrap();
-        let theirs = Rotation::create(&before, &n.keys, thief_next.public()).unwrap().encode();
+        let theirs = Rotation::create(&before, &n.keys, thief_next.public(), 0).unwrap().encode();
 
         let late = T0 + DEFAULT_CERT_VALIDITY;
         let cert = DeviceCert::issue(&n.keys, &n.log, n.dev.public(), "d", late, 100).unwrap();
@@ -1254,7 +1496,7 @@ mod tests {
     }
 
     fn revoke(n: &Node, from: u64) -> Vec<u8> {
-        Revocation::create(&n.keys, &n.log, n.dev.public(), from, "lost").unwrap().encode()
+        Revocation::create(&n.keys, &n.log, T0, n.dev.public(), from, "lost").unwrap().encode()
     }
 
     #[test]
@@ -1332,11 +1574,77 @@ mod tests {
         assert_eq!(d[0].key_event_id, renewed.key_event_id);
     }
 
+    /// The old keys were stolen and used after they had been replaced.
+    #[test]
+    fn records_signed_with_replaced_keys_stop_counting() {
+        let mut n = node();
+        let (old_keys, old_log) =
+            (HybridKeypair::from_secret_bytes(&n.keys.secret_bytes()), n.log.clone());
+        let s = store_with(&n);
+        let e0 = post(&n, 0, None, "mine"); // T0 + 10
+        s.insert_event(e0.wire()).unwrap();
+
+        // The thief certifies a device of their own and revokes the owner's, both
+        // later than a rotation we have not heard of yet.
+        let mut thief = node();
+        thief.inc = n.inc.clone();
+        let forged =
+            DeviceCert::issue(&old_keys, &old_log, thief.dev.public(), "t", T0 + 60, 1000).unwrap();
+        let theirs = post_at(&thief, 0, None, "not mine", T0 + 70);
+        let rev =
+            Revocation::create(&old_keys, &old_log, T0 + 60, n.dev.public(), T0, "ha").unwrap();
+        s.insert_cert(&forged.encode()).unwrap();
+        s.insert_event(theirs.wire()).unwrap();
+        s.insert_revocation(&rev.encode()).unwrap();
+        assert_eq!(s.devices(&n.inc.id()).unwrap().len(), 2);
+
+        // The rotation arrives: all of that is void, whoever heard of it first.
+        let before = n.log.clone();
+        let rotation = rotate_at(&mut n, T0 + 50).encode();
+        s.insert_rotation(&rotation).unwrap();
+        let devices = s.devices(&n.inc.id()).unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!((devices[0].device, devices[0].revoked_from), (n.key(), None));
+        assert!(s.revocation_wires(&n.inc.id()).unwrap().is_empty());
+        assert!(s.cert_wires_for(&n.inc.id(), &thief.key()).unwrap().is_empty());
+        assert!(s.certs_covering(&n.inc.id(), &thief.key(), T0 + 70).unwrap().is_empty());
+        assert!(s.relayable_events_from(&thief.key(), 0).unwrap().is_empty());
+        assert_eq!(s.relayable_events_from(&n.key(), 0).unwrap().len(), 1);
+        let feed: Vec<_> = s.feed(10).unwrap().into_iter().map(|f| f.verified).collect();
+        assert_eq!(feed, [Err(Error::Superseded), Ok(())]);
+
+        let late = Store::open_in_memory().unwrap();
+        late.insert_inception(&n.inc.encode()).unwrap();
+        late.insert_rotation(&rotation).unwrap();
+        late.insert_cert(&n.cert.encode()).unwrap();
+        assert_eq!(late.insert_cert(&forged.encode()), Err(Error::Superseded));
+        assert_eq!(late.insert_revocation(&rev.encode()), Err(Error::Superseded));
+        assert_eq!(late.insert_event(e0.wire()).unwrap(), Inserted::New);
+
+        // A revocation from before the rotation stays, even if a fork claims the
+        // keys were replaced much earlier.
+        let early =
+            Revocation::create(&old_keys, &old_log, T0 + 49, n.dev.public(), T0, "").unwrap();
+        s.insert_revocation(&early.encode()).unwrap();
+        let other = HybridKeypair::generate().unwrap();
+        let fork = Rotation::create(&before, &n.keys, other.public(), 0).unwrap();
+        assert_eq!(s.insert_rotation(&fork.encode()).unwrap(), Inserted::Fork);
+        assert_eq!(s.revoked_from(&n.inc.id(), &n.key()).unwrap(), Some(T0));
+
+        // Even if the thief's fork was heard of first.
+        let s = store_with(&n);
+        s.insert_revocation(&early.encode()).unwrap();
+        s.insert_rotation(&fork.encode()).unwrap();
+        s.insert_rotation(&rotation).unwrap();
+        assert_eq!(s.revoked_from(&n.inc.id(), &n.key()).unwrap(), Some(T0));
+        assert_eq!(s.devices(&n.inc.id()).unwrap().len(), 1);
+    }
+
     #[test]
     fn revocation_by_another_identity_is_refused_or_harmless() {
         let (n, other) = (node(), node());
         let s = store_with(&n);
-        let rev = Revocation::create(&other.keys, &other.log, n.dev.public(), T0, "x").unwrap();
+        let rev = Revocation::create(&other.keys, &other.log, T0, n.dev.public(), T0, "x").unwrap();
         assert_eq!(
             s.insert_revocation(&rev.encode()),
             Err(Error::Missing("identity of revocation"))
@@ -1404,13 +1712,29 @@ mod tests {
         {
             let s = Store::open(&path).unwrap();
             s.insert_inception(&n.inc.encode()).unwrap();
+            s.insert_cert(&n.cert.encode()).unwrap();
             s.db.execute_batch(
-                "DROP TABLE key_events; DROP TABLE revocations; PRAGMA user_version = 1;",
+                "DROP TABLE key_events; DROP TABLE revocations; DROP TABLE approved_devices;
+                 ALTER TABLE certs DROP COLUMN superseded; PRAGMA user_version = 1;",
             )
             .unwrap();
         }
         let s = Store::open(&path).unwrap();
-        assert_eq!(s.insert_rotation(&rotate(&mut n).encode()).unwrap(), Inserted::New);
+        assert_eq!(s.devices(&n.inc.id()).unwrap().len(), 1);
+        let rotation = rotate(&mut n).encode();
+        assert_eq!(s.insert_rotation(&rotation).unwrap(), Inserted::New);
+        // Version 3 had an older record format: refused once it holds such records.
+        let to_v3 = "DROP TABLE approved_devices; ALTER TABLE certs DROP COLUMN superseded;
+                     PRAGMA user_version = 3;";
+        s.db.execute_batch(to_v3).unwrap();
+        drop(s);
+        let refused = Store::open(&path);
+        assert!(matches!(refused, Err(Error::Storage(e)) if e.contains("pre-release")));
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch("DELETE FROM key_events").unwrap();
+        drop(c);
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.insert_rotation(&rotation).unwrap(), Inserted::New);
         drop(s);
         std::fs::remove_dir_all(dir).unwrap();
     }

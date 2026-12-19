@@ -2,7 +2,7 @@
 //!
 //! ## Rotation record (kind 0, op 1)
 //!
-//! Wire form, a CBOR array of 9 items:
+//! Wire form, a CBOR array of 10 items:
 //!
 //! | # | Field | Type |
 //! |---|---|---|
@@ -12,15 +12,22 @@
 //! | 3 | identity | bytes(32): identity ID |
 //! | 4 | seq | uint: previous key event's `seq` + 1 |
 //! | 5 | prev | bytes(32): previous key event's id |
-//! | 6 | keys | bytes: the new hybrid public key |
-//! | 7 | next | bytes(32): BLAKE3 of the hybrid public key after that |
-//! | 8 | signature | bytes: hybrid signature by the **new** `keys` |
+//! | 6 | created_at | uint, claimed time of the rotation in Unix seconds |
+//! | 7 | keys | bytes: the new hybrid public key |
+//! | 8 | next | bytes(32): BLAKE3 of the hybrid public key after that |
+//! | 9 | signature | bytes: hybrid signature by the **new** `keys` |
 //!
-//! The **id** is BLAKE3 of the encoding of items 0–7, and the signature covers
+//! The **id** is BLAKE3 of the encoding of items 0–8, and the signature covers
 //! `"web4-keyevent-v1" || id`.
 //!
 //! Every key event commits to the hash of the keys that may replace it, so only
 //! the holder of those keys can rotate: stealing the *current* keys is not enough.
+//!
+//! A certificate or revocation signed with keys that have since been replaced counts
+//! only if its own time is before the rotation's `created_at`
+//! ([`KeyLog::check_not_superseded`]). Certificates last at most
+//! [`MAX_CERT_VALIDITY`](crate::identity::MAX_CERT_VALIDITY), so old keys are
+//! worthless to a thief that long after a rotation, even with backdating.
 
 use crate::cbor;
 use crate::identity::{DOMAIN_KEY_EVENT, IdentityId, Inception};
@@ -36,6 +43,7 @@ pub struct Rotation {
     identity: IdentityId,
     seq: u64,
     prev: Hash,
+    created_at: u64,
     keys: HybridPublicKey,
     next: Hash,
     signature: HybridSignature,
@@ -44,6 +52,7 @@ pub struct Rotation {
 
 impl Rotation {
     /// Rotate `log`'s identity to `new` keys, committing to `next` after that.
+    /// What the old keys signed at or after `created_at` (Unix seconds) is void.
     ///
     /// Fails if `new` are not the keys the current key event committed to, or if
     /// the identity is compromised (see [`KeyLog::current`]).
@@ -51,10 +60,11 @@ impl Rotation {
         log: &KeyLog,
         new: &HybridKeypair,
         next: &HybridPublicKey,
+        created_at: u64,
     ) -> Result<Self, Error> {
         let cur = log.current()?;
         let seq = cur.seq.checked_add(1).ok_or(Error::Invalid("key event seq overflow"))?;
-        let rotation = Self::signed(log.id(), seq, *cur.id, new, next)?;
+        let rotation = Self::signed(log.id(), seq, *cur.id, created_at, new, next)?;
         rotation.check_follows(&cur)?;
         Ok(rotation)
     }
@@ -64,33 +74,37 @@ impl Rotation {
         identity: IdentityId,
         seq: u64,
         prev: Hash,
+        created_at: u64,
         new: &HybridKeypair,
         next: &HybridPublicKey,
     ) -> Result<Self, Error> {
-        let (keys, next) = (new.public().clone(), next.fingerprint());
-        let id = hash(&Self::body(&identity, seq, &prev, &keys, &next, 8));
-        let signature = new.sign(DOMAIN_KEY_EVENT, &id)?;
-        Ok(Self { identity, seq, prev, keys, next, signature, id })
+        let mut me = Self {
+            identity,
+            seq,
+            prev,
+            created_at,
+            keys: new.public().clone(),
+            next: next.fingerprint(),
+            signature: HybridSignature::from_bytes(&[0; web4_crypto::HYBRID_SIGNATURE_LEN])?,
+            id: [0; 32],
+        };
+        me.id = hash(&me.body(9));
+        me.signature = new.sign(DOMAIN_KEY_EVENT, &me.id)?;
+        Ok(me)
     }
 
-    fn body(
-        identity: &IdentityId,
-        seq: u64,
-        prev: &Hash,
-        keys: &HybridPublicKey,
-        next: &Hash,
-        items: usize,
-    ) -> Vec<u8> {
+    fn body(&self, items: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(5500);
         cbor::array(&mut out, items);
         cbor::uint(&mut out, VERSION);
         cbor::uint(&mut out, kind::KEY_EVENT);
         cbor::uint(&mut out, OP_ROTATE);
-        cbor::bytes(&mut out, &identity.0);
-        cbor::uint(&mut out, seq);
-        cbor::bytes(&mut out, prev);
-        cbor::bytes(&mut out, keys.as_bytes());
-        cbor::bytes(&mut out, next);
+        cbor::bytes(&mut out, &self.identity.0);
+        cbor::uint(&mut out, self.seq);
+        cbor::bytes(&mut out, &self.prev);
+        cbor::uint(&mut out, self.created_at);
+        cbor::bytes(&mut out, self.keys.as_bytes());
+        cbor::bytes(&mut out, &self.next);
         out
     }
 
@@ -118,10 +132,16 @@ impl Rotation {
         &self.prev
     }
 
-    /// Wire form (9-item CBOR array).
+    /// Claimed time of the rotation (Unix seconds).
+    #[must_use]
+    pub fn created_at(&self) -> u64 {
+        self.created_at
+    }
+
+    /// Wire form (10-item CBOR array).
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Self::body(&self.identity, self.seq, &self.prev, &self.keys, &self.next, 9);
+        let mut out = self.body(10);
         cbor::bytes(&mut out, self.signature.as_bytes());
         out
     }
@@ -130,7 +150,7 @@ impl Rotation {
     /// means nothing until [`KeyLog::add`] has accepted it.
     pub fn decode(wire: &[u8]) -> Result<Self, Error> {
         let v = cbor::decode(wire)?;
-        let f = v.array_of(9)?;
+        let f = v.array_of(10)?;
         if f[0].as_uint()? != VERSION
             || f[1].as_uint()? != kind::KEY_EVENT
             || f[2].as_uint()? != OP_ROTATE
@@ -141,15 +161,16 @@ impl Rotation {
             identity: IdentityId(f[3].as_fixed()?),
             seq: f[4].as_uint()?,
             prev: f[5].as_fixed()?,
-            keys: HybridPublicKey::from_bytes(f[6].as_bytes()?)?,
-            next: f[7].as_fixed()?,
-            signature: HybridSignature::from_bytes(f[8].as_bytes()?)?,
+            created_at: f[6].as_uint()?,
+            keys: HybridPublicKey::from_bytes(f[7].as_bytes()?)?,
+            next: f[8].as_fixed()?,
+            signature: HybridSignature::from_bytes(f[9].as_bytes()?)?,
             id: [0; 32],
         };
         if me.encode() != wire {
             return Err(Error::Encoding(cbor::Error::NonCanonical));
         }
-        me.id = hash(&Self::body(&me.identity, me.seq, &me.prev, &me.keys, &me.next, 8));
+        me.id = hash(&me.body(9));
         Ok(me)
     }
 
@@ -262,6 +283,25 @@ impl KeyLog {
         self.fork.is_some_and(|f| event.seq >= f)
     }
 
+    /// When the keys of this key event were replaced, if they were.
+    ///
+    /// After a fork several rotations replace the same key event. The latest time
+    /// counts: otherwise a thief with the next keys could void the owner's older
+    /// certificates and revocations by forking with an early `created_at`.
+    #[must_use]
+    pub fn replaced_at(&self, id: &Hash) -> Option<u64> {
+        self.rotations.iter().filter(|r| r.prev == *id).map(|r| r.created_at).max()
+    }
+
+    /// May something signed at `time` (Unix seconds) with the keys of key event
+    /// `id` still count? Not if those keys had already been replaced by then.
+    pub fn check_not_superseded(&self, id: &Hash, time: u64) -> Result<(), Error> {
+        match self.replaced_at(id) {
+            Some(replaced) if time >= replaced => Err(Error::Superseded),
+            _ => Ok(()),
+        }
+    }
+
     /// The key event holding the identity's current keys. An error if the
     /// identity is compromised, since no branch is authoritative then.
     pub fn current(&self) -> Result<KeyEventRef<'_>, Error> {
@@ -303,7 +343,7 @@ mod tests {
         let (k, mut log) = chain(5);
         assert_eq!(log.current().unwrap().seq, 0);
         for i in 1..=3 {
-            let r = Rotation::create(&log, &k[i], k[i + 1].public()).unwrap();
+            let r = Rotation::create(&log, &k[i], k[i + 1].public(), T0).unwrap();
             let back = Rotation::decode(&r.encode()).unwrap();
             assert_eq!(back, r);
             log.add(back.clone()).unwrap();
@@ -319,8 +359,8 @@ mod tests {
     fn rejects_wrong_next_keys() {
         let (k, mut log) = chain(3);
         let other = keys();
-        assert!(Rotation::create(&log, &other, k[2].public()).is_err());
-        let forged = Rotation::signed(log.id(), 1, log.id().0, &other, k[2].public()).unwrap();
+        assert!(Rotation::create(&log, &other, k[2].public(), T0).is_err());
+        let forged = Rotation::signed(log.id(), 1, log.id().0, T0, &other, k[2].public()).unwrap();
         assert_eq!(
             log.add(forged),
             Err(Error::Invalid("rotation keys are not the ones committed to"))
@@ -331,7 +371,7 @@ mod tests {
     fn rejects_rotation_signed_by_old_keys() {
         let (k, mut log) = chain(3);
         // Right new keys, but the signature comes from the keys being replaced.
-        let mut r = Rotation::create(&log, &k[1], k[2].public()).unwrap();
+        let mut r = Rotation::create(&log, &k[1], k[2].public(), T0).unwrap();
         r.signature = k[0].sign(DOMAIN_KEY_EVENT, &r.id).unwrap();
         let r = Rotation::decode(&r.encode()).unwrap();
         assert!(matches!(log.add(r), Err(Error::Crypto(_))));
@@ -342,12 +382,12 @@ mod tests {
     fn rejects_broken_links_and_tampering() {
         let (k, mut log) = chain(4);
         let id = log.id();
-        let r1 = Rotation::create(&log, &k[1], k[2].public()).unwrap();
+        let r1 = Rotation::create(&log, &k[1], k[2].public(), T0).unwrap();
         // Wrong seq.
-        let gap = Rotation::signed(id, 2, id.0, &k[1], k[2].public()).unwrap();
+        let gap = Rotation::signed(id, 2, id.0, T0, &k[1], k[2].public()).unwrap();
         assert!(log.add(gap).is_err());
         // Unknown previous key event.
-        let lost = Rotation::signed(id, 2, *r1.id(), &k[2], k[3].public()).unwrap();
+        let lost = Rotation::signed(id, 2, *r1.id(), T0, &k[2], k[3].public()).unwrap();
         assert_eq!(log.add(lost), Err(Error::Missing("previous key event")));
         // Another identity.
         let (_, mut other) = chain(2);
@@ -366,23 +406,44 @@ mod tests {
     #[test]
     fn fork_means_compromised() {
         let (k, mut log) = chain(4);
-        let r1 = Rotation::create(&log, &k[1], k[2].public()).unwrap();
+        let r1 = Rotation::create(&log, &k[1], k[2].public(), T0).unwrap();
         log.add(r1).unwrap();
         // Someone else who holds k[2] rotates too.
-        let mine = Rotation::create(&log, &k[2], k[3].public()).unwrap();
-        let thief = Rotation::create(&log, &k[2], keys().public()).unwrap();
+        let mine = Rotation::create(&log, &k[2], k[3].public(), T0 + 10).unwrap();
+        let thief = Rotation::create(&log, &k[2], keys().public(), T0 + 5).unwrap();
         log.add(mine.clone()).unwrap();
         assert!(!log.compromised());
         log.add(thief.clone()).unwrap();
         assert!(log.compromised());
         assert!(matches!(log.current(), Err(Error::Compromised)));
-        assert!(Rotation::create(&log, &k[3], keys().public()).is_err());
+        assert!(Rotation::create(&log, &k[3], keys().public(), T0).is_err());
         // Both branches are kept; only events from the fork onwards are contested.
         for (id, contested) in
             [(&log.id().0, false), (mine.prev(), false), (mine.id(), true), (thief.id(), true)]
         {
             assert_eq!(log.contested(&log.get(id).unwrap()), contested);
         }
+        // Forking cannot move the replacement of the older keys forward.
+        assert_eq!(log.replaced_at(mine.prev()), Some(T0 + 10));
+        assert_eq!(log.replaced_at(mine.id()), None);
+    }
+
+    /// A thief holding only the old keys can backdate, but not sign for later.
+    #[test]
+    fn certificates_signed_with_replaced_keys() {
+        let (k, mut log) = chain(3);
+        let before = log.clone();
+        let dev = DeviceKeypair::generate().unwrap();
+        log.add(Rotation::create(&log, &k[1], k[2].public(), T0).unwrap()).unwrap();
+        let cert = |from| DeviceCert::issue(&k[0], &before, dev.public(), "d", from, 100).unwrap();
+        cert(T0 - 1).verify(&log).unwrap();
+        for from in [T0, T0 + 1, T0 + 1_000_000] {
+            cert(from).verify(&before).unwrap();
+            assert_eq!(cert(from).verify(&log), Err(Error::Superseded));
+        }
+        // Only the rotation that replaced those keys matters, not later ones.
+        log.add(Rotation::create(&log, &k[2], keys().public(), T0 + 500).unwrap()).unwrap();
+        assert_eq!(cert(T0 + 1).verify(&log), Err(Error::Superseded));
     }
 
     #[test]
@@ -390,7 +451,7 @@ mod tests {
         let (k, mut log) = chain(3);
         let dev = DeviceKeypair::generate().unwrap();
         let old = DeviceCert::issue(&k[0], &log, dev.public(), "d", T0, 100).unwrap();
-        log.add(Rotation::create(&log, &k[1], k[2].public()).unwrap()).unwrap();
+        log.add(Rotation::create(&log, &k[1], k[2].public(), T0 + 50).unwrap()).unwrap();
         // Signed before the rotation: still good until it expires.
         old.verify(&log).unwrap();
         old.check_time(T0 + 99).unwrap();

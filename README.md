@@ -74,9 +74,13 @@ web4 device link-finish w4cert1…        # new device: ready to post
 web4 device list
 ```
 
-Certificates last 14 days. On a linked device, `web4 device renew` prints a new
-request to approve in the same way. Or run `web4 device renew phone` on the
-primary and sync the two devices.
+Certificates last 14 days. A linked device renews its own by itself when it syncs
+with the primary and less than 7 days are left, or the identity keys were rotated.
+The primary prints every such renewal, and `web4 device list` shows the last one.
+
+A device whose certificate has already expired must be approved by hand again:
+`web4 device renew` on it prints a new request. `web4 device auto-renew phone off`
+(on the primary) makes that the rule for one device.
 
 `w4cert1…` strings are long (about 14,000 characters). Use `-` in place of the
 string to read it from a file or pipe: `web4 device link-finish - < answer.txt`.
@@ -94,6 +98,10 @@ web4 identity rotate                          # replace the identity keys
 `rotate` uses the keys in `next-identity.key` and then overwrites that file with new
 ones. Keep the file offline (`--next-key /media/usb/next-identity.key`): whoever
 has it can take over the identity. Other nodes learn of both changes by syncing.
+
+After a rotation the old keys cannot sign anything new. Someone who stole them can
+still backdate a certificate to before the rotation, but no certificate is accepted
+for longer than 30 days.
 
 The milestone 2 demo runs all of this on one machine with a simulated clock:
 

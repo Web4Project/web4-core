@@ -183,7 +183,7 @@ mod tests {
         let mut rotations = Vec::new();
         for _ in 0..n {
             let after = HybridKeypair::generate().unwrap();
-            let r = Rotation::create(&log, &next, after.public()).unwrap();
+            let r = Rotation::create(&log, &next, after.public(), T0).unwrap();
             rotations.push(r.encode());
             log.add(r).unwrap();
             keys = std::mem::replace(&mut next, after);

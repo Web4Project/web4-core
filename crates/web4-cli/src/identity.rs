@@ -1,11 +1,12 @@
 //! `web4 identity …`: rotate the identity keys and show the identity's state
 //! (spec 3.2).
 
-use crate::{K_IDENTITY, Node, Res, device, err, not_primary, renew_own, write_secret};
+use crate::{K_IDENTITY, Node, Res, device, err, not_primary, now, renew_own, write_secret};
 use clap::Subcommand;
 use std::path::{Path, PathBuf};
 use web4_core::crypto::{Hash, HybridKeypair};
 use web4_core::keylog::{KeyLog, Rotation};
+use web4_core::link::fingerprint;
 
 #[derive(Subcommand)]
 pub enum IdentityCommand {
@@ -88,7 +89,12 @@ fn rotate(node: &mut Node, next_key: Option<PathBuf>) -> Res<()> {
     let commitment = *log.current().map_err(err("rotate"))?.next;
     let new = next_keys(&path, &staged, &commitment)?;
     let after = HybridKeypair::generate().map_err(err("key generation"))?;
-    let rotation = Rotation::create(&log, &new, after.public()).map_err(err("rotate"))?;
+    // What the old keys sign from `created_at` on is void. One second from now keeps
+    // what we signed up to this moment, such as a revocation just before this.
+    let created_at = now().saturating_add(1);
+    let rotation =
+        Rotation::create(&log, &new, after.public(), created_at).map_err(err("rotate"))?;
+    let before = node.store.devices(&node.id).map_err(err("database"))?;
 
     // The keys after this one must be safely on disk before the rotation exists:
     // without them the identity could never rotate again.
@@ -109,10 +115,22 @@ fn rotate(node: &mut Node, next_key: Option<PathBuf>) -> Res<()> {
 
     println!("rotated to key event {}", rotation.seq());
     eprintln!("New next-rotation keys: {} (move this file somewhere offline)", path.display());
-    if node.store.devices(&node.id).map_err(err("database"))?.len() > 1 {
+    let devices = node.store.devices(&node.id).map_err(err("database"))?;
+    // Dated after this rotation: made by a thief, or while a clock was wrong.
+    for d in before {
+        let name = format!("{} \"{}\"", fingerprint(&d.device), d.name);
+        match devices.iter().find(|n| n.device == d.device) {
+            None => eprintln!("WARNING: {name} has no valid certificate any more."),
+            Some(n) if d.revoked_from.is_some() && n.revoked_from.is_none() => {
+                eprintln!("WARNING: the revocation of {name} no longer counts; revoke it again.");
+            }
+            Some(_) => {}
+        }
+    }
+    if devices.len() > 1 {
         eprintln!(
-            "Other devices keep working until their certificates expire. To renew one now: \
-             web4 device renew <name>, then sync."
+            "Other devices renew their certificates the next time they sync with this one \
+             (see `web4 device list`)."
         );
     }
     Ok(())

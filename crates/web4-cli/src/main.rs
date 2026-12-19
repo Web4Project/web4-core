@@ -122,6 +122,28 @@ struct Node {
     home: PathBuf,
 }
 
+impl Node {
+    /// This node's side of a sync happening now.
+    fn local(&self) -> sync::Local<'_> {
+        sync::Local {
+            store: &self.store,
+            id: self.id,
+            device: Some(&self.device),
+            identity_keys: self.identity_keys.as_ref(),
+            now: now(),
+        }
+    }
+
+    /// When the certificate this device uses now runs out.
+    fn certified_until(&self) -> Res<Option<u64>> {
+        let certs = self
+            .store
+            .certs_covering(&self.id, self.device.public().as_bytes(), now())
+            .map_err(err("database"))?;
+        Ok(certs.iter().map(|c| c.valid_until).max())
+    }
+}
+
 const K_IDENTITY: &str = "identity_secret";
 const K_DEVICE: &str = "device_secret";
 const K_ID: &str = "identity_id";
@@ -129,6 +151,12 @@ const K_NAME: &str = "device_name";
 
 fn open_store(home: &std::path::Path) -> Res<Store> {
     Store::open(&home.join("web4.sqlite")).map_err(err("cannot open database"))
+}
+
+fn load_identity_keys(store: &Store) -> Res<Option<HybridKeypair>> {
+    let Some(k) = store.local(K_IDENTITY).map_err(err("database"))? else { return Ok(None) };
+    let k = k.try_into().map_err(|_| "corrupt identity key")?;
+    Ok(Some(HybridKeypair::from_secret_bytes(&k)))
 }
 
 fn load(home: PathBuf) -> Res<Node> {
@@ -142,12 +170,7 @@ fn load(home: PathBuf) -> Res<Node> {
             .into());
     }
     let id = IdentityId(get(K_ID)?.try_into().map_err(|_| "corrupt identity id")?);
-    let identity_keys = match store.local(K_IDENTITY).map_err(err("database"))? {
-        Some(k) => Some(HybridKeypair::from_secret_bytes(
-            &k.try_into().map_err(|_| "corrupt identity key")?,
-        )),
-        None => None,
-    };
+    let identity_keys = load_identity_keys(&store)?;
     let device = DeviceKeypair::from_secret_bytes(
         &get(K_DEVICE)?.try_into().map_err(|_| "corrupt device key")?,
     );
@@ -179,7 +202,7 @@ fn run(cli: Cli) -> Res<()> {
         Command::Feed { limit } => feed(&load(home)?, limit),
         Command::Peers { wait } => peers(wait),
         Command::Sync { peer, wait } => sync_cmd(&load(home)?, peer, wait),
-        Command::Serve { port, no_mdns } => serve(&load(home)?, port, no_mdns),
+        Command::Serve { port, no_mdns } => serve(&mut load(home)?, port, no_mdns),
         #[cfg(feature = "test-tools")]
         Command::DebugTamper => tamper(&load(home)?),
     }
@@ -283,19 +306,17 @@ fn ensure_certified(node: &Node) -> Res<()> {
     {
         return Err(format!("this device was revoked from {}", fmt_time(from)));
     }
-    let until = node
-        .store
-        .certs_covering(&node.id, device, t)
-        .map_err(err("database"))?
-        .iter()
-        .map(|c| c.valid_until)
-        .max();
+    let until = node.certified_until()?;
     let expiring = until.is_none_or(|u| t.saturating_add(24 * 3600) >= u);
     if expiring && node.identity_keys.is_some() {
         eprintln!("Renewing device certificate.");
         renew_own(node)?;
     } else if let (true, Some(u)) = (expiring, until) {
-        eprintln!("This device's certificate expires {}; run `web4 device renew`.", fmt_time(u));
+        eprintln!(
+            "This device's certificate expires {}; sync with the primary device or run \
+             `web4 device renew`.",
+            fmt_time(u)
+        );
     } else if until.is_none() {
         return Err("this device has no certificate valid right now; run `web4 device renew` \
                     and approve it on the primary device"
@@ -378,19 +399,24 @@ fn sync_cmd(node: &Node, peer: Option<SocketAddr>, wait: u64) -> Res<()> {
             .into());
     }
     let mut ok = 0;
+    let before = node.certified_until()?;
     for (label, addrs) in targets {
         let Some(mut ch) = addrs.iter().find_map(|a| lan::connect(*a).ok()) else {
             eprintln!("{label}: unreachable");
             continue;
         };
-        match sync::initiate(&node.store, &node.id, &mut ch) {
+        match sync::initiate(&node.local(), &mut ch) {
             Ok(r) => {
                 ok += 1;
                 let who = r.peer.map_or(label, |p| p.short());
                 println!("{}", report_line(&who, &r));
+                print_renewal(&r);
             }
             Err(e) => eprintln!("{label}: sync failed: {e}"),
         }
+    }
+    if let Some(until) = node.certified_until()?.filter(|u| before.is_some_and(|b| *u > b)) {
+        println!("this device's certificate was renewed until {}", fmt_time(until));
     }
     identity::warn_if_compromised(node)?;
     if ok == 0 { Err("sync failed with every peer".into()) } else { Ok(()) }
@@ -407,7 +433,23 @@ fn report_line(who: &str, r: &sync::SyncReport) -> String {
     s
 }
 
-fn serve(node: &Node, port: u16, no_mdns: bool) -> Res<()> {
+/// The primary device's log of automatic renewals.
+fn print_renewal(r: &sync::SyncReport) {
+    if let Some(cert) = &r.renewed {
+        println!(
+            "{}: renewed the certificate of \"{}\" ({}) until {}",
+            fmt_time(now()),
+            cert.name,
+            fingerprint(cert.device.as_bytes()),
+            fmt_time(cert.valid_until)
+        );
+    }
+    if let Some(e) = &r.renewal_refused {
+        println!("{}: refused to renew a device's certificate: {e}", fmt_time(now()));
+    }
+}
+
+fn serve(node: &mut Node, port: u16, no_mdns: bool) -> Res<()> {
     let listener = lan::listen(port).map_err(err("listen"))?;
     let port = listener.local_addr().map_err(err("listen"))?.port();
     let _advert = if no_mdns {
@@ -425,13 +467,18 @@ fn serve(node: &Node, port: u16, no_mdns: bool) -> Res<()> {
     println!("serving {} on port {port}", node.id.short());
     loop {
         match lan::accept(&listener) {
-            Ok((mut ch, addr)) => match sync::respond(&node.store, &node.id, &mut ch) {
-                Ok(r) => println!(
-                    "{} ({addr})",
-                    report_line(&r.peer.map_or("peer".into(), |p| p.short()), &r)
-                ),
-                Err(e) => eprintln!("{addr}: sync failed: {e}"),
-            },
+            Ok((mut ch, addr)) => {
+                // `web4 identity rotate` may have replaced them since the last sync.
+                node.identity_keys = load_identity_keys(&node.store)?;
+                match sync::respond(&node.local(), &mut ch) {
+                    Ok(r) => {
+                        let who = r.peer.map_or("peer".into(), |p| p.short());
+                        println!("{} ({addr})", report_line(&who, &r));
+                        print_renewal(&r);
+                    }
+                    Err(e) => eprintln!("{addr}: sync failed: {e}"),
+                }
+            }
             Err(e) => eprintln!("accept failed: {e}"),
         }
     }

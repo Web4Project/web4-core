@@ -37,12 +37,14 @@ on() {
 refused() { if on "$@"; then fail "should have been refused: $*"; fi; }
 shows() { grep -qF -- "$1" <<<"$OUT" || fail "expected \"$1\""; }
 hides() { if grep -qF -- "$1" <<<"$OUT"; then fail "did not expect \"$1\""; fi; }
-# serve DEVICE: answer syncs in the background; sets $ADDR.
+# serve DEVICE: answer syncs in the background, at the simulated time of the start;
+# sets $ADDR.
 serve() {
-  "$WEB4" --home "$DIR/$1" serve --port 0 --no-mdns >"$DIR/$1.log" 2>&1 &
+  local log=$DIR/$1-$NOW.log
+  WEB4_TEST_NOW=$NOW "$WEB4" --home "$DIR/$1" serve --port 0 --no-mdns >"$log" 2>&1 &
   SERVERS+=($!)
   for _ in $(seq 100); do
-    ADDR=$(sed -nE 's/.* on port ([0-9]+)$/127.0.0.1:\1/p' "$DIR/$1.log")
+    ADDR=$(sed -nE 's/.* on port ([0-9]+)$/127.0.0.1:\1/p' "$log")
     [[ -n $ADDR ]] && return
     sleep 0.05
   done
@@ -68,9 +70,8 @@ on friend feed; shows "from the laptop"; shows "from the phone"
 title "3. Rotate the identity keys; both keep posting"
 on laptop identity rotate
 on phone post "phone, after the rotation"
-on laptop device renew phone
 on laptop post "laptop, after the rotation"
-on phone sync --peer "$LAPTOP"
+on phone sync --peer "$LAPTOP"; shows "certificate was renewed"
 on phone identity status; shows "key event:    1"; hides "earlier identity keys"
 on friend sync --peer "$LAPTOP"
 on friend feed; [[ $(grep -c verified <<<"$OUT") == 4 ]] || fail "expected 4 verified posts"
@@ -87,12 +88,18 @@ for device in laptop friend phone; do
 done
 refused phone post "once more"
 
-title "5. A tablet's certificate runs out"
+title "5. A tablet renews by itself, until it stays away too long"
 on tablet device link-request --name tablet; REQUEST=$OUT
 on laptop device approve "$REQUEST" --yes; ANSWER=$OUT
 on tablet device link-finish "$ANSWER"
 on tablet post "hello from the tablet"
+NOW=$((NOW + 8 * DAY)); echo "... 8 days pass ..."
+serve laptop; LAPTOP=$ADDR
+on tablet sync --peer "$LAPTOP"; shows "certificate was renewed"
+on laptop device list; shows "last auto-renewed"
 NOW=$((NOW + 15 * DAY)); echo "... 15 days pass ..."
+serve laptop; LAPTOP=$ADDR
+on tablet sync --peer "$LAPTOP"; hides "renewed"
 refused tablet post "too late"
 on tablet device renew; REQUEST=$OUT
 on laptop device approve "$REQUEST" --yes; ANSWER=$OUT
