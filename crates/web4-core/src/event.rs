@@ -260,6 +260,7 @@ mod tests {
     use super::*;
     use crate::identity::{DEFAULT_CERT_VALIDITY, Inception};
     use crate::keylog::Rotation;
+    use crate::renew::RenewRequest;
     use crate::revocation::Revocation;
     use web4_crypto::HybridKeypair;
 
@@ -506,11 +507,15 @@ mod tests {
         let after_secret: [u8; 64] = std::array::from_fn(|i| 0xc0 ^ i as u8);
         let next = HybridKeypair::from_secret_bytes(&next_secret).deterministic_for_test_vectors();
         let after = HybridKeypair::from_secret_bytes(&after_secret);
-        let rot = Rotation::create(&f.log, &next, after.public()).unwrap();
+        let rot = Rotation::create(&f.log, &next, after.public(), T0 + 7200).unwrap();
 
         // Revocation of the device, signed by the inception's keys.
         let keys = HybridKeypair::from_secret_bytes(&id_secret).deterministic_for_test_vectors();
-        let rev = Revocation::create(&keys, &f.log, f.dev.public(), T0 + 3600, "lost").unwrap();
+        let rev = Revocation::create(&keys, &f.log, T0 + 3700, f.dev.public(), T0 + 3600, "lost")
+            .unwrap();
+
+        // The device asks for a new certificate during a sync.
+        let renew = RenewRequest::create(&f.inc.id(), &f.dev, T0 + 86_400).unwrap();
 
         let ev = |s: &SignedEvent| {
             let e = s.event();
@@ -593,6 +598,7 @@ mod tests {
                 "      \"identity\": \"{}\",\n",
                 "      \"seq\": {},\n",
                 "      \"prev\": \"{}\",\n",
+                "      \"created_at\": {},\n",
                 "      \"current_keys\": \"the hybrid public key of next_identity_secret\",\n",
                 "      \"next_keys_hash\": \"{}\"\n",
                 "    }},\n",
@@ -606,12 +612,21 @@ mod tests {
                 "      \"kind\": 101,\n",
                 "      \"identity\": \"{}\",\n",
                 "      \"key_event_id\": \"{}\",\n",
+                "      \"created_at\": {},\n",
                 "      \"device_key\": \"{}\",\n",
                 "      \"revoked_from\": {},\n",
                 "      \"reason\": \"{}\"\n",
                 "    }},\n",
                 "    \"expected_id\": \"{}\",\n",
                 "    \"expected_wire_hex\": \"{}\"\n",
+                "  }},\n",
+                "  \"renew_request\": {{\n",
+                "    \"fields\": {{\n",
+                "      \"identity\": \"{}\",\n",
+                "      \"device_key\": \"{}\",\n",
+                "      \"time\": {}\n",
+                "    }},\n",
+                "    \"expected_signature_hex\": \"{}\"\n",
                 "  }},\n",
                 "  \"events\": [\n{},\n{}\n  ]\n",
                 "}}\n"
@@ -633,17 +648,23 @@ mod tests {
             hex(&rot.identity().0),
             rot.seq(),
             hex(rot.prev()),
+            rot.created_at(),
             hex(&after.public().fingerprint()),
             hex(&after_secret),
             hex(rot.id()),
             hex(&rot.encode()),
             hex(&rev.identity.0),
             hex(&rev.key_event_id),
+            rev.created_at,
             hex(rev.device.as_bytes()),
             rev.revoked_from,
             rev.reason,
             hex(&rev.id()),
             hex(&rev.encode()),
+            hex(&f.inc.id().0),
+            hex(renew.device.as_bytes()),
+            renew.time,
+            hex(&renew.signature.0),
             ev(&e0),
             ev(&e1),
         )

@@ -62,34 +62,43 @@ dev_pub = Ed25519PrivateKey.from_private_bytes(H(v["device_secret"])).public_key
 assert dev_pub.public_bytes_raw() == cert[4]
 assert cf["valid_from"] < cf["valid_until"]
 
-# Rotation: [1, 0, op=1, identity, seq, prev, current_keys, next_keys_hash, sig], signed by the new keys.
+# Rotation: [1, 0, op=1, identity, seq, prev, created_at, current_keys, next_keys_hash,
+# sig], signed by the new keys.
 r = v["rotation"]
 rf = r["fields"]
 rot_wire = H(r["expected_wire_hex"])
 rot = cbor2.loads(rot_wire)
-assert canon(rot) == rot_wire and len(rot) == 9, "rotation not canonical"
+assert canon(rot) == rot_wire and len(rot) == 10, "rotation not canonical"
 assert rot[:6] == [rf["version"], rf["kind"], rf["op"], H(rf["identity"]), rf["seq"], H(rf["prev"])]
+assert rot[6] == rf["created_at"]
 assert rot[3] == ident and rot[4] == 1 and rot[5] == ident, "follows the inception"
-assert b3(rot[6]) == inc[6], "pre-rotation: new keys must match the inception's commitment"
-assert rot[7] == H(rf["next_keys_hash"]) and len(rot[7]) == 32
+assert b3(rot[7]) == inc[6], "pre-rotation: new keys must match the inception's commitment"
+assert rot[8] == H(rf["next_keys_hash"]) and len(rot[8]) == 32
 rot_id = b3(body(rot))
 assert rot_id.hex() == r["expected_id"]
 new_pub = Ed25519PrivateKey.from_private_bytes(nxt[32:]).public_key()
-assert new_pub.public_bytes_raw() == rot[6][MLDSA_PK:]
-new_pub.verify(rot[8][MLDSA_SIG:], b"web4-keyevent-v1" + rot_id)
+assert new_pub.public_bytes_raw() == rot[7][MLDSA_PK:]
+new_pub.verify(rot[9][MLDSA_SIG:], b"web4-keyevent-v1" + rot_id)
 
-# Revocation: [1, 101, identity, key_event_id, device_key, revoked_from, reason, sig].
+# Revocation: [1, 101, identity, key_event_id, created_at, device_key, revoked_from, reason, sig].
 k = v["revocation"]
 kf = k["fields"]
 rev_wire = H(k["expected_wire_hex"])
 rev = cbor2.loads(rev_wire)
-assert canon(rev) == rev_wire and len(rev) == 8, "revocation not canonical"
-assert rev[:7] == [kf["version"], kf["kind"], H(kf["identity"]), H(kf["key_event_id"]),
-                   H(kf["device_key"]), kf["revoked_from"], kf["reason"]]
-assert rev[2] == ident and rev[3] == ident and rev[4] == cert[4]
+assert canon(rev) == rev_wire and len(rev) == 9, "revocation not canonical"
+assert rev[:8] == [kf["version"], kf["kind"], H(kf["identity"]), H(kf["key_event_id"]),
+                   kf["created_at"], H(kf["device_key"]), kf["revoked_from"], kf["reason"]]
+assert rev[2] == ident and rev[3] == ident and rev[5] == cert[4]
 rev_id = b3(body(rev))
 assert rev_id.hex() == k["expected_id"]
-id_ed_pub.verify(rev[7][MLDSA_SIG:], b"web4-revoke-v1" + rev_id)
+id_ed_pub.verify(rev[8][MLDSA_SIG:], b"web4-revoke-v1" + rev_id)
+
+# Renewal request: the device signs BLAKE3([identity, device_key, time]).
+q = v["renew_request"]
+qf = q["fields"]
+assert H(qf["identity"]) == ident and H(qf["device_key"]) == cert[4]
+digest = b3(canon([ident, cert[4], qf["time"]]))
+dev_pub.verify(H(q["expected_signature_hex"]), b"web4-renew-v1" + digest)
 
 # Events.
 prev = None
@@ -113,4 +122,4 @@ for i, e in enumerate(v["events"]):
     assert fields[4] == prev
     prev = eid
 
-print(f"OK: inception, certificate, rotation, revocation and {len(v['events'])} events verified independently")
+print(f"OK: inception, certificate, rotation, revocation, renewal request and {len(v['events'])} events verified independently")

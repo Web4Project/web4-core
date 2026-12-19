@@ -19,15 +19,46 @@
 //! and cheap for a peer that already has them. Two devices of the *same* identity
 //! also exchange their newest certificates, which delivers renewals.
 //!
+//! A linked device whose certificate runs out soon also sends `Renew` before its
+//! `Done`. If the peer is its identity's primary device and agrees
+//! ([`web4_core::renew::answer`]), the peer sends the new certificate in a
+//! `Records` message before its own next `Done`.
+//!
 //! Every received record is fully validated before it is stored. Invalid ones
 //! are counted and skipped; the rest of the sync carries on.
 
 use crate::proto::{Channel, MAX_FRAME, Message, PROTOCOL_VERSION};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
-use web4_core::crypto::Hash;
-use web4_core::identity::IdentityId;
+use web4_core::crypto::{DeviceKeypair, Hash, HybridKeypair};
+use web4_core::identity::{DeviceCert, IdentityId};
+use web4_core::renew::{self, Answer, RenewRequest};
 use web4_core::store::{Inserted, Store};
+
+/// This side of a sync.
+#[derive(Clone, Copy)]
+pub struct Local<'a> {
+    /// The database.
+    pub store: &'a Store,
+    /// Our identity.
+    pub id: IdentityId,
+    /// Our device key, needed to ask for a renewed certificate.
+    pub device: Option<&'a DeviceKeypair>,
+    /// Our identity keys, held by the primary device only. With them this side
+    /// renews the certificates of the identity's other devices.
+    pub identity_keys: Option<&'a HybridKeypair>,
+    /// The current time (Unix seconds).
+    pub now: u64,
+}
+
+impl std::fmt::Debug for Local<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Local")
+            .field("id", &self.id)
+            .field("now", &self.now)
+            .finish_non_exhaustive()
+    }
+}
 
 /// What a sync did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -44,6 +75,11 @@ pub struct SyncReport {
     pub forks: usize,
     /// Records or events we refused.
     pub rejected: usize,
+    /// The certificate we issued because the peer, another device of our identity,
+    /// asked for one.
+    pub renewed: Option<DeviceCert>,
+    /// Why we refused to issue one.
+    pub renewal_refused: Option<web4_core::Error>,
 }
 
 /// Why a sync stopped.
@@ -82,38 +118,92 @@ impl From<web4_core::Error> for SyncError {
 }
 
 /// Run a sync as the side that opened the connection.
-pub fn initiate(
-    store: &Store,
-    me: &IdentityId,
-    ch: &mut impl Channel,
-) -> Result<SyncReport, SyncError> {
+pub fn initiate(local: &Local<'_>, ch: &mut impl Channel) -> Result<SyncReport, SyncError> {
+    let store = local.store;
     let mut report = SyncReport::default();
-    ch.send(&Message::Hello { version: PROTOCOL_VERSION, identity: *me })?;
+    ch.send(&Message::Hello { version: PROTOCOL_VERSION, identity: local.id })?;
     ch.send(&Message::Heads(store.heads()?))?;
     report.peer = Some(expect_hello(ch)?);
     let theirs = expect_heads(ch)?;
-    receive(store, ch, &mut report)?;
-    send_missing(store, me, ch, &theirs, &mut report)?;
-    match ch.recv()? {
-        Message::Done => Ok(report),
-        _ => Err(SyncError::Protocol("expected final Done")),
+    let request = receive(store, ch, &mut report)?;
+    send_missing(local, ch, &theirs, &mut report)?;
+    if let Some(request) = request {
+        answer_renewal(local, &request, ch, &mut report)?;
+    }
+    ask_renewal(local, ch, &report)?;
+    ch.send(&Message::Done)?;
+    loop {
+        match ch.recv()? {
+            Message::Done => return Ok(report),
+            // The answer to our `Renew`.
+            records @ Message::Records { .. } => store_records(store, records, &mut report),
+            _ => return Err(SyncError::Protocol("expected final Done")),
+        }
     }
 }
 
 /// Run a sync as the side that accepted the connection.
-pub fn respond(
-    store: &Store,
-    me: &IdentityId,
-    ch: &mut impl Channel,
-) -> Result<SyncReport, SyncError> {
+pub fn respond(local: &Local<'_>, ch: &mut impl Channel) -> Result<SyncReport, SyncError> {
+    let store = local.store;
     let mut report = SyncReport { peer: Some(expect_hello(ch)?), ..SyncReport::default() };
     let theirs = expect_heads(ch)?;
-    ch.send(&Message::Hello { version: PROTOCOL_VERSION, identity: *me })?;
+    ch.send(&Message::Hello { version: PROTOCOL_VERSION, identity: local.id })?;
     ch.send(&Message::Heads(store.heads()?))?;
-    send_missing(store, me, ch, &theirs, &mut report)?;
-    receive(store, ch, &mut report)?;
+    send_missing(local, ch, &theirs, &mut report)?;
+    ask_renewal(local, ch, &report)?;
+    ch.send(&Message::Done)?;
+    if let Some(request) = receive(store, ch, &mut report)? {
+        answer_renewal(local, &request, ch, &mut report)?;
+    }
     ch.send(&Message::Done)?;
     Ok(report)
+}
+
+/// On a linked device talking to another device of its identity: ask for a new
+/// certificate if ours needs one.
+fn ask_renewal(
+    local: &Local<'_>,
+    ch: &mut impl Channel,
+    report: &SyncReport,
+) -> Result<(), SyncError> {
+    if let Some(device) = local.device
+        && local.identity_keys.is_none()
+        && report.peer == Some(local.id)
+        && local.store.needs_renewal(&local.id, device.public().as_bytes(), local.now)?
+    {
+        ch.send(&Message::Renew(RenewRequest::create(&local.id, device, local.now)?))?;
+    }
+    Ok(())
+}
+
+/// On the primary device: renew the peer's certificate, or note why not.
+fn answer_renewal(
+    local: &Local<'_>,
+    request: &RenewRequest,
+    ch: &mut impl Channel,
+    report: &mut SyncReport,
+) -> Result<(), SyncError> {
+    // Another linked device cannot help, and says nothing.
+    let Some(keys) = local.identity_keys else { return Ok(()) };
+    let cert = match renew::answer(local.store, &local.id, keys, request, local.now) {
+        Ok(Answer::Renewed(cert)) => {
+            report.renewed = Some(cert.clone());
+            cert
+        }
+        Ok(Answer::Current(cert)) => cert,
+        Err(e @ web4_core::Error::Storage(_)) => return Err(e.into()),
+        Err(e) => {
+            report.renewal_refused = Some(e);
+            return Ok(());
+        }
+    };
+    ch.send(&Message::Records {
+        inceptions: vec![],
+        key_events: vec![],
+        certs: vec![cert.encode()],
+        revocations: vec![],
+    })?;
+    Ok(())
 }
 
 fn expect_hello(ch: &mut impl Channel) -> Result<IdentityId, SyncError> {
@@ -146,14 +236,14 @@ fn expect_heads(ch: &mut impl Channel) -> Result<PeerHeads, SyncError> {
     }
 }
 
-/// Send everything the peer lacks according to its heads, then `Done`.
+/// Send everything the peer lacks according to its heads.
 fn send_missing(
-    store: &Store,
-    me: &IdentityId,
+    local: &Local<'_>,
     ch: &mut impl Channel,
     theirs: &PeerHeads,
     report: &mut SyncReport,
 ) -> Result<(), SyncError> {
+    let store = local.store;
     // Per chain: everything above the peer's head, plus our events *at* the peer's
     // head seq that the peer does not have (a fork), so it is detected and kept.
     let mut tops: Vec<(Hash, u64)> = Vec::new();
@@ -208,10 +298,10 @@ fn send_missing(
     for (device, author, _) in &plan {
         certs.extend(store.cert_wires_for(author, device)?);
     }
-    if report.peer == Some(*me) {
+    if report.peer == Some(local.id) {
         // Two devices of one identity: this is how a renewed certificate reaches
         // the device it is for.
-        certs.extend(store.newest_cert_wires(me)?);
+        certs.extend(store.newest_cert_wires(&local.id)?);
     }
     let records = |inceptions, key_events, certs, revocations| Message::Records {
         inceptions,
@@ -227,7 +317,6 @@ fn send_missing(
         report.sent += events.len();
         send_chunked(ch, events, Message::Events)?;
     }
-    ch.send(&Message::Done)?;
     Ok(())
 }
 
@@ -255,32 +344,29 @@ fn send_chunked(
     Ok(())
 }
 
-/// Store everything the peer sends until its `Done`.
-fn receive(store: &Store, ch: &mut impl Channel, report: &mut SyncReport) -> Result<(), SyncError> {
+/// Store the contents of a `Records` message; invalid ones are counted.
+fn store_records(store: &Store, records: Message, report: &mut SyncReport) {
+    let Message::Records { inceptions, key_events, certs, revocations } = records else { return };
+    let mut insert = |wires: Vec<Vec<u8>>, f: fn(&Store, &[u8]) -> _| {
+        report.rejected += wires.iter().filter(|w| Result::is_err(&f(store, w))).count();
+    };
+    insert(inceptions, Store::insert_inception);
+    insert(key_events, Store::insert_rotation);
+    insert(certs, Store::insert_cert);
+    insert(revocations, Store::insert_revocation);
+}
+
+/// Store everything the peer sends until its `Done`. Returns its request for a new
+/// certificate, if it made one.
+fn receive(
+    store: &Store,
+    ch: &mut impl Channel,
+    report: &mut SyncReport,
+) -> Result<Option<RenewRequest>, SyncError> {
+    let mut request = None;
     loop {
         match ch.recv()? {
-            Message::Records { inceptions, key_events, certs, revocations } => {
-                for w in inceptions {
-                    if store.insert_inception(&w).is_err() {
-                        report.rejected += 1;
-                    }
-                }
-                for w in key_events {
-                    if store.insert_rotation(&w).is_err() {
-                        report.rejected += 1;
-                    }
-                }
-                for w in certs {
-                    if store.insert_cert(&w).is_err() {
-                        report.rejected += 1;
-                    }
-                }
-                for w in revocations {
-                    if store.insert_revocation(&w).is_err() {
-                        report.rejected += 1;
-                    }
-                }
-            }
+            records @ Message::Records { .. } => store_records(store, records, report),
             Message::Events(events) => {
                 // One database transaction per message (a frame holds up to 1 MiB).
                 for result in store.insert_events(&events)? {
@@ -292,7 +378,9 @@ fn receive(store: &Store, ch: &mut impl Channel, report: &mut SyncReport) -> Res
                     }
                 }
             }
-            Message::Done => return Ok(()),
+            Message::Renew(r) if request.is_none() => request = Some(r),
+            Message::Renew(_) => return Err(SyncError::Protocol("more than one Renew")),
+            Message::Done => return Ok(request),
             Message::Hello { .. } | Message::Heads(_) => {
                 return Err(SyncError::Protocol("unexpected message during transfer"));
             }
@@ -347,6 +435,9 @@ mod tests {
         head: Option<(u64, Hash)>,
         keys: [u8; 64],
         next: [u8; 64],
+        /// Set on nodes that take part in renewal; the primary device's keys.
+        primary: Option<HybridKeypair>,
+        now: u64,
     }
 
     impl Node {
@@ -362,7 +453,7 @@ mod tests {
             store.insert_inception(&inc.encode()).unwrap();
             store.insert_cert(&cert.encode()).unwrap();
             let (keys, next) = (*keys.secret_bytes(), *next.secret_bytes());
-            Node { id: inc.id(), store, cert, dev, head: None, keys, next }
+            Node { id: inc.id(), store, cert, dev, head: None, keys, next, primary: None, now: T0 }
         }
 
         /// A second node holding the same identity and device key (e.g. a cloned
@@ -373,7 +464,27 @@ mod tests {
             store.insert_cert(&self.cert.encode()).unwrap();
             let dev = DeviceKeypair::from_secret_bytes(&self.dev.secret_bytes());
             let cert = self.cert.clone();
-            Node { id: self.id, store, cert, dev, head: None, keys: self.keys, next: self.next }
+            Node {
+                id: self.id,
+                store,
+                cert,
+                dev,
+                head: None,
+                keys: self.keys,
+                next: self.next,
+                primary: None,
+                now: T0,
+            }
+        }
+
+        fn local(&self) -> Local<'_> {
+            Local {
+                store: &self.store,
+                id: self.id,
+                device: Some(&self.dev),
+                identity_keys: self.primary.as_ref(),
+                now: self.now,
+            }
         }
 
         fn log(&self) -> KeyLog {
@@ -384,7 +495,7 @@ mod tests {
         fn rotate(&mut self) {
             let new = HybridKeypair::from_secret_bytes(&self.next);
             let next = HybridKeypair::generate().unwrap();
-            let r = Rotation::create(&self.log(), &new, next.public()).unwrap();
+            let r = Rotation::create(&self.log(), &new, next.public(), T0 + 50).unwrap();
             self.store.insert_rotation(&r.encode()).unwrap();
             (self.keys, self.next) = (self.next, *next.secret_bytes());
         }
@@ -430,10 +541,10 @@ mod tests {
         let (mut ca, mut cb) = pair();
         cb.hook = hook;
         let t = std::thread::spawn(move || {
-            let r = respond(&b.store, &b.id, &mut cb).unwrap();
+            let r = respond(&b.local(), &mut cb).unwrap();
             (b, r)
         });
-        let ra = initiate(&a.store, &a.id, &mut ca).unwrap();
+        let ra = initiate(&a.local(), &mut ca).unwrap();
         let (b, rb) = t.join().unwrap();
         (a, b, ra, rb)
     }
@@ -627,7 +738,7 @@ mod tests {
 
         let keys = HybridKeypair::from_secret_bytes(&home.keys);
         let dev = home.dev.public();
-        let rev = Revocation::create(&keys, &home.log(), dev, T0 + 101, "lost").unwrap();
+        let rev = Revocation::create(&keys, &home.log(), T0 + 101, dev, T0 + 101, "lost").unwrap();
         home.store.insert_revocation(&rev.encode()).unwrap();
         let mut phone = phone;
         phone.post("after"); // T0 + 101: the phone has not heard yet
@@ -666,6 +777,112 @@ mod tests {
         assert!(phone.store.newest_cert_wires(&phone.id).unwrap().contains(&wire));
     }
 
+    /// A primary device and a phone it approved, both at time `now`.
+    fn primary_and_phone(now: u64) -> (Node, Node) {
+        let mut home = Node::new();
+        let mut phone = home.twin();
+        home.dev = DeviceKeypair::generate().unwrap();
+        home.primary = Some(HybridKeypair::from_secret_bytes(&home.keys));
+        home.store.approve_device(phone.dev.public().as_bytes()).unwrap();
+        (home.now, phone.now) = (now, now);
+        (home, phone)
+    }
+
+    const DAY: u64 = 24 * 60 * 60;
+
+    #[test]
+    fn linked_device_renews_whoever_connects() {
+        for phone_connects in [true, false] {
+            let (home, phone) = primary_and_phone(T0 + 8 * DAY);
+            let run = |home: Node, phone: Node| {
+                if phone_connects {
+                    let (phone, home, rp, rh) = sync(phone, home, None);
+                    (home, phone, rh, rp)
+                } else {
+                    sync(home, phone, None)
+                }
+            };
+            let (home, phone, rh, rp) = run(home, phone);
+            let cert = rh.renewed.expect("renewed");
+            assert_eq!((rh.rejected, rp.rejected, rp.renewed), (0, 0, None));
+            assert_eq!(phone.store.newest_cert_wires(&phone.id).unwrap(), [cert.encode()]);
+            // Nothing more to do the next time.
+            let (_, _, rh, _) = run(home, phone);
+            assert_eq!((rh.renewed, rh.renewal_refused), (None, None));
+        }
+    }
+
+    #[test]
+    fn renewal_after_a_rotation() {
+        let (mut home, phone) = primary_and_phone(T0 + DAY);
+        home.rotate();
+        home.primary = Some(HybridKeypair::from_secret_bytes(&home.keys));
+        // The phone connects and learns of the rotation during this very sync.
+        let (phone, home, _, rh) = sync(phone, home, None);
+        assert!(rh.renewed.is_some());
+        let key = *phone.dev.public().as_bytes();
+        for n in [&home, &phone] {
+            assert!(n.store.fresh_cert(&n.id, &key, n.now).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn no_renewal_for_revoked_expired_or_switched_off_devices() {
+        let t = T0 + 8 * DAY;
+        let key = |n: &Node| *n.dev.public().as_bytes();
+        let certs = |n: &Node| n.store.newest_cert_wires(&n.id).unwrap();
+
+        // Revoked: the phone learns of it in this sync and does not even ask. When
+        // the primary connects, the phone asks first and is refused.
+        for phone_connects in [true, false] {
+            let (home, phone) = primary_and_phone(t);
+            let keys = HybridKeypair::from_secret_bytes(&home.keys);
+            let rev = Revocation::create(&keys, &home.log(), t, phone.dev.public(), t, "").unwrap();
+            home.store.insert_revocation(&rev.encode()).unwrap();
+            let before = certs(&phone);
+            let (phone, rh) = if phone_connects {
+                let (phone, _, _, rh) = sync(phone, home, None);
+                (phone, rh)
+            } else {
+                let (_, phone, rh, _) = sync(home, phone, None);
+                assert_eq!(rh.renewal_refused, Some(web4_core::Error::Revoked));
+                (phone, rh)
+            };
+            assert_eq!((rh.renewed, certs(&phone)), (None, before));
+        }
+
+        // Switched off.
+        let (home, phone) = primary_and_phone(t);
+        home.store.set_auto_renew(&key(&phone), false).unwrap();
+        let (_, home, _, rh) = sync(phone, home, None);
+        assert!(rh.renewed.is_none() && rh.renewal_refused.is_some());
+        assert_eq!(certs(&home).len(), 1);
+
+        // Expired: an honest phone does not ask. One that lies about the time is
+        // refused by the primary's own clock.
+        let (home, mut phone) = primary_and_phone(T0 + DEFAULT_CERT_VALIDITY);
+        phone.now -= 60;
+        let (_, home, _, rh) = sync(phone, home, None);
+        assert!(rh.renewed.is_none() && rh.renewal_refused.is_some());
+        assert_eq!(certs(&home).len(), 1);
+    }
+
+    #[test]
+    fn only_the_primary_of_the_same_identity_is_asked() {
+        // Another linked device ignores the request.
+        let (_, phone) = primary_and_phone(T0 + 8 * DAY);
+        let mut tablet = phone.twin();
+        tablet.now = phone.now;
+        let (phone, _, rp, rt) = sync(phone, tablet, None);
+        assert_eq!((rp.renewed, rt.renewed, rt.renewal_refused), (None, None, None));
+        // Someone else's primary device is not asked at all.
+        let mut stranger = Node::new();
+        stranger.primary = Some(HybridKeypair::from_secret_bytes(&stranger.keys));
+        stranger.now = phone.now;
+        let (_, _, _, rs) = sync(phone, stranger, None);
+        assert_eq!((rs.renewed, rs.renewal_refused, rs.rejected), (None, None, 0));
+    }
+
     #[test]
     fn key_log_fork_spreads_and_flags_the_identity() {
         // Two holders of the same next keys rotate differently.
@@ -689,11 +906,20 @@ mod tests {
         let a = Node::new();
         let (mut ca, mut cb) = pair();
         cb.send(&Message::Done).unwrap(); // instead of Hello
-        assert!(matches!(initiate(&a.store, &a.id, &mut ca), Err(SyncError::Protocol(_))));
+        assert!(matches!(initiate(&a.local(), &mut ca), Err(SyncError::Protocol(_))));
 
         let (mut ca, mut cb) = pair();
         cb.send(&Message::Hello { version: 99, identity: a.id }).unwrap();
-        assert!(matches!(initiate(&a.store, &a.id, &mut ca), Err(SyncError::Protocol(_))));
+        assert!(matches!(initiate(&a.local(), &mut ca), Err(SyncError::Protocol(_))));
+
+        // Two renewal requests in one sync.
+        let (mut ca, mut cb) = pair();
+        cb.send(&Message::Hello { version: PROTOCOL_VERSION, identity: a.id }).unwrap();
+        cb.send(&Message::Heads(vec![])).unwrap();
+        let renew = Message::Renew(RenewRequest::create(&a.id, &a.dev, T0).unwrap());
+        cb.send(&renew).unwrap();
+        cb.send(&renew).unwrap();
+        assert!(matches!(initiate(&a.local(), &mut ca), Err(SyncError::Protocol(_))));
     }
 
     #[test]

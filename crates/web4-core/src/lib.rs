@@ -7,6 +7,7 @@ pub mod event;
 pub mod identity;
 pub mod keylog;
 pub mod link;
+pub mod renew;
 pub mod revocation;
 pub mod store;
 
@@ -54,6 +55,8 @@ pub enum Error {
     Compromised,
     /// The device was revoked by its identity before this was created.
     Revoked,
+    /// Signed with identity keys that had already been replaced by then.
+    Superseded,
     /// The database failed.
     Storage(String),
 }
@@ -67,6 +70,7 @@ impl std::fmt::Display for Error {
             Error::Missing(s) => write!(f, "missing {s}"),
             Error::Compromised => f.write_str("identity compromised: conflicting key rotations"),
             Error::Revoked => f.write_str("device revoked"),
+            Error::Superseded => f.write_str("signed with identity keys that were replaced"),
             Error::Storage(s) => write!(f, "storage: {s}"),
         }
     }

@@ -50,7 +50,16 @@ pub struct Server {
 
 impl Server {
     pub fn start(home: &Path) -> Self {
-        let mut child = Command::new(BIN)
+        Self::start_at(None, home)
+    }
+
+    /// The same with a pretended time, which then stands still.
+    pub fn start_at(now: Option<u64>, home: &Path) -> Self {
+        let mut cmd = Command::new(BIN);
+        if let Some(t) = now {
+            cmd.env("WEB4_TEST_NOW", t.to_string());
+        }
+        let mut child = cmd
             .arg("--home")
             .arg(home)
             .args(["serve", "--port", "0", "--no-mdns"])

@@ -80,6 +80,17 @@ fn two_devices_one_identity() {
     ok(&b, &["sync", "--peer", &server.addr]);
     assert!(ok(&a, &["device", "renew"]).contains("renewed until"));
 
+    // Automatic renewal is a switch on the primary device.
+    assert!(ok(&a, &["device", "list"]).contains("auto-renew on"));
+    assert!(ok(&a, &["device", "auto-renew", "phone", "off"]).contains("off"));
+    assert!(ok(&a, &["identity", "status"]).contains("auto-renew off"));
+    ok(&a, &["device", "auto-renew", &fp, "on"]);
+    assert!(ok(&a, &["device", "list"]).contains("auto-renew on"));
+    assert!(fails(&a, &["device", "auto-renew", "laptop", "off"]).contains("always renews"));
+    assert!(fails(&a, &["device", "auto-renew", "phone", "maybe"]).contains("possible values"));
+    assert!(fails(&b, &["device", "auto-renew", "phone", "on"]).contains("identity keys"));
+    assert!(!ok(&b, &["device", "list"]).contains("auto-renew"), "only the primary knows");
+
     // An answer from a different identity does not re-link a linked device.
     let stranger = dir.join("stranger");
     ok(&stranger, &["init"]);

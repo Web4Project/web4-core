@@ -92,14 +92,19 @@ fn milestone_2_demo() {
         feed.lines().map(|l| l.split_whitespace().nth(3).unwrap()).collect();
     assert_eq!(authors.len(), 1, "{feed}");
 
-    // 3. Rotate. Both keep posting; B's certificate is renewed under the new keys.
+    // 3. Rotate. Both keep posting; B's certificate is renewed under the new keys
+    // by itself when it syncs with the primary.
+    // The primary's server is already running and has to notice the new keys.
+    let on_time = Server::start_at(Some(T0 + 105), &a);
     run(100, &a, &["identity", "rotate"]);
     run(101, &b, &["post", "two from phone"]);
     let status = run(102, &a, &["identity", "status"]);
     assert!(status.contains("key event:    1") && status.contains("earlier identity keys"));
-    run(103, &a, &["device", "renew", "phone"]);
     run(104, &a, &["post", "two from laptop"]);
-    sync(105, &b);
+    let out = run(105, &b, &["sync", "--peer", &on_time.addr]);
+    assert!(out.contains("certificate was renewed until"), "{out}");
+    drop(on_time);
+    assert!(run(106, &a, &["device", "list"]).contains("last auto-renewed"));
     sync(106, &c);
     for home in [&a, &b] {
         let status = run(107, home, &["identity", "status"]);
@@ -113,6 +118,7 @@ fn milestone_2_demo() {
     assert!(refused(200, &b, &["device", "revoke", "phone"]).contains("identity keys"));
     assert!(refused(200, &a, &["device", "revoke", "nobody"]).contains("no device"));
     run(200, &a, &["device", "revoke", "phone", "--reason", "lost"]);
+    run(200, &a, &["identity", "rotate"]); // in the same second: keeps the revocation
     assert!(refused(201, &a, &["device", "revoke", "phone"]).contains("already revoked"));
     run(210, &b, &["post", "three from phone"]); // B has not heard yet
     let thief = Server::start(&b);
@@ -126,9 +132,10 @@ fn milestone_2_demo() {
     }
     assert!(refused(215, &b, &["post", "four"]).contains("revoked"));
     assert!(refused(216, &a, &["device", "approve", request.trim(), "--yes"]).contains("revoked"));
+    assert!(refused(216, &a, &["device", "auto-renew", "phone", "on"]).contains("revoked"));
     assert!(run(217, &a, &["identity", "status"]).contains("REVOKED"));
 
-    // 5. A certificate that lapses stops a device until it is renewed.
+    // 5. A certificate that lapses stops a device until it is renewed by hand.
     let d = dir.join("d");
     let request = run(300, &d, &["device", "link-request", "--name", "tablet"]);
     let answer = run(300, &a, &["device", "approve", request.trim(), "--yes"]);
@@ -138,10 +145,25 @@ fn milestone_2_demo() {
     assert!(refused(later, &d, &["post", "too late"]).contains("device renew"));
     let late = refused(later, &d, &["device", "link-finish", answer.trim()]);
     assert!(late.contains("expired"), "{late}");
+    let on_time = Server::start_at(Some(T0 + later), &a);
+    run(later, &d, &["sync", "--peer", &on_time.addr]);
+    assert!(refused(later, &d, &["post", "still too late"]).contains("device renew"));
     let request = run(later, &d, &["device", "renew"]);
     let answer = run(later, &a, &["device", "approve", request.trim(), "--yes"]);
     run(later, &d, &["device", "link-finish", answer.trim()]);
     run(later + 1, &d, &["post", "renewed tablet"]);
+
+    // Seen in time it renews by itself, unless that is switched off. Here the
+    // primary device is the one that connects, and prints the renewal.
+    run(later, &a, &["device", "auto-renew", "tablet", "off"]);
+    let tablet = Server::start_at(Some(T0 + later + 8 * DAY), &d);
+    let connect = || run(later + 8 * DAY, &a, &["sync", "--peer", &tablet.addr]);
+    assert!(connect().contains("refused to renew"));
+    run(later, &a, &["device", "auto-renew", "tablet", "on"]);
+    assert!(connect().contains("renewed the certificate of \"tablet\""));
+    assert!(!connect().contains("renew"), "once is enough");
+    drop((on_time, tablet));
+    run(later + 15 * DAY, &d, &["post", "tablet, much later"]);
     sync(later + 2, &d);
     let feed = run(later + 3, &a, &["feed"]);
     assert!(feed.contains("from tablet") && feed.contains("renewed tablet"), "{feed}");

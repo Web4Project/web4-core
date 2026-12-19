@@ -32,7 +32,7 @@
 //! | 4 | device | bytes(32): device Ed25519 public key |
 //! | 5 | name | text, at most 64 bytes |
 //! | 6 | valid_from | uint, Unix seconds |
-//! | 7 | valid_until | uint, Unix seconds, after `valid_from` |
+//! | 7 | valid_until | uint, Unix seconds, after `valid_from` by at most 30 days |
 //! | 8 | signature | bytes: hybrid signature by those keys |
 //!
 //! The **certificate id** is BLAKE3 of the encoding of items 0–7. The signature
@@ -50,6 +50,8 @@ pub const DOMAIN_KEY_EVENT: &str = "web4-keyevent-v1";
 pub const DOMAIN_DEVICE_CERT: &str = "web4-devcert-v1";
 /// Default device certificate lifetime: 14 days.
 pub const DEFAULT_CERT_VALIDITY: u64 = 14 * 24 * 60 * 60;
+/// Longest device certificate lifetime anyone accepts: 30 days.
+pub const MAX_CERT_VALIDITY: u64 = 30 * 24 * 60 * 60;
 /// Longest device name, in bytes.
 pub const MAX_DEVICE_NAME: usize = 64;
 /// Human-readable prefix of identity IDs.
@@ -256,11 +258,9 @@ impl DeviceCert {
         validity: u64,
     ) -> Result<Self, Error> {
         check_name(name)?;
-        if validity == 0 {
-            return Err(Error::Invalid("certificate validity must be positive"));
-        }
         let valid_until =
             valid_from.checked_add(validity).ok_or(Error::Invalid("validity overflows"))?;
+        check_window(valid_from, valid_until)?;
         let mut cert = Self {
             identity,
             key_event_id,
@@ -281,8 +281,9 @@ impl DeviceCert {
     }
 
     /// Check the certificate was signed by the keys of the key event it names, and
-    /// that this key event is in the identity's log. A later rotation does not
-    /// invalidate it. Does **not** check the time window (see
+    /// that this key event is in the identity's log. If those keys were replaced
+    /// later, the certificate must start before that ([`Error::Superseded`]
+    /// otherwise). Does **not** check the time window (see
     /// [`Self::check_time`]) or whether the key event is contested (see
     /// [`KeyLog::contested`]).
     pub fn verify(&self, log: &KeyLog) -> Result<(), Error> {
@@ -291,6 +292,7 @@ impl DeviceCert {
         }
         let key_event =
             log.get(&self.key_event_id).ok_or(Error::Missing("key event of certificate"))?;
+        log.check_not_superseded(&self.key_event_id, self.valid_from)?;
         Ok(key_event.keys.verify(DOMAIN_DEVICE_CERT, &self.id(), &self.signature)?)
     }
 
@@ -346,13 +348,21 @@ impl DeviceCert {
             valid_until: f[7].as_uint()?,
             signature: HybridSignature::from_bytes(f[8].as_bytes()?)?,
         };
-        if me.valid_until <= me.valid_from {
-            return Err(Error::Invalid("certificate window is empty"));
-        }
+        check_window(me.valid_from, me.valid_until)?;
         if me.encode() != wire {
             return Err(Error::Encoding(cbor::Error::NonCanonical));
         }
         Ok(me)
+    }
+}
+
+fn check_window(valid_from: u64, valid_until: u64) -> Result<(), Error> {
+    match valid_until.checked_sub(valid_from) {
+        None | Some(0) => Err(Error::Invalid("certificate window is empty")),
+        Some(n) if n > MAX_CERT_VALIDITY => {
+            Err(Error::Invalid("certificate lasts longer than 30 days"))
+        }
+        Some(_) => Ok(()),
     }
 }
 
@@ -492,5 +502,23 @@ mod tests {
         assert!(DeviceCert::issue(&keys, &log, dev.public(), "a\nb", T0, 60).is_err());
         assert!(DeviceCert::issue(&keys, &log, dev.public(), "x", T0, 0).is_err());
         assert!(DeviceCert::decode(&[0x80]).is_err());
+    }
+
+    #[test]
+    fn rejects_cert_over_30_days() {
+        const DAY: u64 = 24 * 60 * 60;
+        let (keys, log) = identity();
+        let dev = DeviceKeypair::generate().unwrap();
+        let issue = |days| DeviceCert::issue(&keys, &log, dev.public(), "x", T0, days * DAY);
+        let longest = issue(30).unwrap();
+        DeviceCert::decode(&longest.encode()).unwrap().verify(&log).unwrap();
+        let too_long = Error::Invalid("certificate lasts longer than 30 days");
+        assert_eq!(issue(31), Err(too_long.clone()));
+        // Properly signed by someone who ignores the limit.
+        let mut forged = longest;
+        forged.valid_until += DAY;
+        forged.signature = keys.sign(DOMAIN_DEVICE_CERT, &forged.id()).unwrap();
+        forged.verify(&log).unwrap();
+        assert_eq!(DeviceCert::decode(&forged.encode()), Err(too_long));
     }
 }

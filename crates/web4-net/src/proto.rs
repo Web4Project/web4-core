@@ -12,16 +12,19 @@
 //! | 2 | `Records` | arrays of wire forms (bytes): inceptions, rotations, device certificates, device revocations |
 //! | 3 | `Events` | array of event wire forms (bytes) |
 //! | 4 | `Done` | — |
+//! | 5 | `Renew` | device key (bytes 32), time (uint), device signature (bytes 64) |
 
 use std::io::{self, Read, Write};
 use web4_core::cbor::{self, Value};
-use web4_core::crypto::Hash;
+use web4_core::crypto::{DevicePublicKey, DeviceSignature, Hash};
 use web4_core::identity::IdentityId;
+use web4_core::renew::RenewRequest;
 
 /// Largest frame accepted or sent: 1 MiB.
 pub const MAX_FRAME: usize = 1024 * 1024;
-/// Sync protocol version. Version 2 added key events and revocations to `Records`.
-pub const PROTOCOL_VERSION: u64 = 2;
+/// Sync protocol version. Version 2 added key events and revocations to `Records`;
+/// version 3 changed their format and added `Renew`.
+pub const PROTOCOL_VERSION: u64 = 3;
 
 /// A sync message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +54,8 @@ pub enum Message {
     Events(Vec<Vec<u8>>),
     /// The sender has nothing more to send.
     Done,
+    /// A linked device asks its identity's primary device for a new certificate.
+    Renew(RenewRequest),
 }
 
 fn bad(msg: &'static str) -> io::Error {
@@ -107,6 +112,13 @@ impl Message {
                 cbor::array(&mut out, 1);
                 cbor::uint(&mut out, 4);
             }
+            Message::Renew(r) => {
+                cbor::array(&mut out, 4);
+                cbor::uint(&mut out, 5);
+                cbor::bytes(&mut out, r.device.as_bytes());
+                cbor::uint(&mut out, r.time);
+                cbor::bytes(&mut out, &r.signature.0);
+            }
         }
         out
     }
@@ -153,6 +165,15 @@ impl Message {
             4 => {
                 need(1)?;
                 Message::Done
+            }
+            5 => {
+                need(4)?;
+                let shape = |_| cbor::Error::Shape;
+                Message::Renew(RenewRequest {
+                    device: DevicePublicKey::from_bytes(items[1].as_bytes()?).map_err(shape)?,
+                    time: items[2].as_uint()?,
+                    signature: DeviceSignature::from_bytes(items[3].as_bytes()?).map_err(shape)?,
+                })
             }
             _ => return Err(cbor::Error::Shape),
         })
@@ -224,8 +245,11 @@ impl<S: Read + Write> Channel for StreamChannel<S> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+    use web4_core::crypto::DeviceKeypair;
 
     fn all_messages() -> Vec<Message> {
+        let dev = DeviceKeypair::from_secret_bytes(&[9; 32]);
+        let renew = RenewRequest::create(&IdentityId([7; 32]), &dev, 1_800_000_000).unwrap();
         vec![
             Message::Hello { version: 1, identity: IdentityId([7; 32]) },
             Message::Heads(vec![]),
@@ -238,6 +262,7 @@ mod tests {
             },
             Message::Events(vec![vec![0xaa; 300]]),
             Message::Done,
+            Message::Renew(renew),
         ]
     }
 
@@ -273,7 +298,9 @@ mod tests {
         let cases: &[&[u8]] = &[
             &[],                                   // empty frame
             &[0x80],                               // empty array
-            &[0x81, 0x05],                         // unknown type
+            &[0x81, 0x06],                         // unknown type
+            &[0x81, 0x05],                         // Renew without its fields
+            &[0x84, 0x05, 0x40, 0x00, 0x40],       // Renew with empty key and signature
             &[0x82, 0x04, 0x00],                   // Done with extra item
             &[0x82, 0x00, 0x01],                   // Hello missing identity
             &[0x82, 0x01, 0x81, 0x00],             // Heads entry not a triple
